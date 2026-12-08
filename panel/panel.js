@@ -157,6 +157,7 @@ pictures blocked until "Show images"). Links open through Galaxia (galaxia.ui.li
     });
     kids.push(el("button", { type: "button", class: "split add", title: "Add a split", "aria-label": "Add a split", onclick: () => showSettings("splits") }, icon("plus", 14)));
     window.agKit.patch(box, kids);
+    $("ask-btn").hidden = !(S.settings.ai || {}).ask;      // (Ask AI turned off in settings: its button gone)
   }
 
   function drawNav() {
@@ -245,7 +246,9 @@ pictures blocked until "Show images"). Links open through Galaxia (galaxia.ui.li
     const agentDraft = [...S.drafts.values()].some((d) => d.thread === r.id);
     const who = r.who && r.who.length ? r.who.join(", ") : nameOf(r.from);
     const quick = el("span", { class: "quick" },
-      ...(r.inbox ? [quickBtn("done", "Done (E)", () => act("done", [r.id]))] : [quickBtn("inbox", "Move to inbox (Shift+E)", () => act("inbox", [r.id]))]),
+      ...(r.trash ? [quickBtn("undo", "Restore (#)", () => act("untrash", [r.id]))] : r.spam ? [quickBtn("inbox", "Not spam (!)", () => act("not_spam", [r.id]))]
+        : r.snoozed ? [quickBtn("inbox", "Unsnooze (Shift+H)", () => act("unsnooze", [r.id]))]
+          : r.inbox ? [quickBtn("done", "Done (E)", () => act("done", [r.id]))] : [quickBtn("inbox", "Move to inbox (Shift+E)", () => act("inbox", [r.id]))]),
       quickBtn("snooze", "Snooze (H)", (e) => snoozePicker([r.id], e.currentTarget)),
       quickBtn(r.starred ? "starOn" : "star", r.starred ? "Unstar (S)" : "Star (S)", () => act(r.starred ? "unstar" : "star", [r.id])),
       quickBtn("trash", "Trash (#)", () => act("trash", [r.id])));
@@ -325,7 +328,9 @@ pictures blocked until "Show images"). Links open through Galaxia (galaxia.ui.li
       quickBtn("trash", "Trash (#)", () => act("trash", ids)), quickBtn("x", "Clear selection (Esc)", () => { S.picked.clear(); drawList(); }));
   }
   function agentDraftRow(d) {
-    return el("div", { class: "row", role: "option", onclick: () => openCompose({ mode: "new", prefill: d, agentDraft: d.id }) },
+    const open = () => openCompose({ mode: "new", prefill: d, agentDraft: d.id });
+    return el("div", { class: "row", role: "button", tabindex: "0", "aria-label": `Draft by ${d.by_name || "an agent"}: ${d.subject || "(no subject)"}`, onclick: open,
+      onkeydown: (e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); e.stopPropagation(); open(); } } },
       el("span", { class: "lead" }), el("span", { class: "who" }, `To: ${(d.to || []).map(nameOf).join(", ") || "—"}`),
       el("span", { class: "mid" }, el("span", { class: "subj" }, d.subject || "(no subject)"), el("span", { class: "snip" }, d.text)),
       el("span", { class: "end" }, el("span", { class: "chip ai-d" }, `Draft by ${d.by_name || "an agent"}`)));
@@ -371,6 +376,7 @@ pictures blocked until "Show images"). Links open through Galaxia (galaxia.ui.li
     S.screen = null;
     $("screen").hidden = true;
     closeThread(false);
+    $("list").hidden = false;              // (from a screen -- settings, sign-in -- the list shown again)
     if (view !== S.view) { S.picked.clear(); S.cur = 0; S.rows = []; }
     S.view = view;
     if (!view.startsWith("search:")) keep.set("view", view);
@@ -452,25 +458,32 @@ pictures blocked until "Show images"). Links open through Galaxia (galaxia.ui.li
   let threadAsk = 0;
   async function openThread(id, opts = {}) {
     const ask = ++threadAsk;
+    if (S.open !== id) pendingReply = null;
     if (S.compose && S.compose.inline) closeCompose(true);
     S.open = id; S.threadError = "";
+    const again = !!opts.keep && S.open === id && S.thread && S.thread.thread.messages;   // (the same thread, read again)
     const known = S.rows.find((r) => r.id === id);
-    S.thread = known ? { thread: { ...known, messages: null }, ai: {}, drafts: [] } : null;
-    $("list").hidden = true; $("thread").hidden = false; $("searchbar").hidden = true;
-    drawThread();
-    $("thread").scrollTop = 0;
+    if (!again) {
+      S.thread = known ? { thread: { ...known, messages: null }, ai: {}, drafts: [] } : null;
+      $("list").hidden = true; $("thread").hidden = false; $("searchbar").hidden = true;
+      drawThread();
+      $("thread").scrollTop = 0;
+    }
     try {
       const got = await get(`thread?${q({ id, fresh: opts.fresh ? 1 : null })}`);
       if (ask !== threadAsk || S.open !== id) return;
       S.thread = got;
       S.open = got.thread.id;
       const msgs = got.thread.messages;
-      S.folded = new Set(msgs.slice(0, -1).filter((m) => !m.unread).map((m) => m.id));
+      // earlier messages folded, unless read again: then as the user left them (new ones open)
+      S.folded = again ? new Set([...S.folded].filter((x) => msgs.slice(0, -1).some((m) => m.id === x)))
+        : new Set(msgs.slice(0, -1).filter((m) => !m.unread).map((m) => m.id));
       drawThread();
       if (opts.message) { const m = document.querySelector(`[data-mid="${CSS.escape(opts.message)}"]`); if (m) m.scrollIntoView({ block: "start" }); }
-      if (got.thread.unread) { act("read", [got.thread.id], { quiet: true }); }
+      if (got.thread.unread && !again) { act("read", [got.thread.id], { quiet: true }); }
       drawSide();
-      if (got.own_draft && !S.compose) openCompose({ mode: "reply", prefill: got.own_draft, draftId: got.own_draft.draft_id, quietOpen: true });
+      if (pendingReply) openCompose(pendingReply);
+      else if (got.own_draft && !S.compose) openCompose({ mode: "reply", prefill: got.own_draft, draftId: got.own_draft.draft_id, quietOpen: true });
     } catch (e) {
       if (ask !== threadAsk) return;
       S.threadError = why(e);
@@ -479,6 +492,7 @@ pictures blocked until "Show images"). Links open through Galaxia (galaxia.ui.li
     reportView();
   }
   function closeThread(redraw = true) {
+    pendingReply = null;
     if (!S.open) return;
     if (S.compose && S.compose.inline) closeCompose(true);
     S.open = null; S.thread = null;
@@ -499,47 +513,77 @@ pictures blocked until "Show images"). Links open through Galaxia (galaxia.ui.li
     if (t.trash) out.push(el("span", { class: "chip" }, "Trash"));
     return out;
   }
+  // what had the keyboard's focus in a box redrawn: found again after (by its message, its kind and its name), so a
+  // thread drawn again as the backend tells something never takes the user's place away
+  function focusKey(box) {
+    const a = document.activeElement;
+    if (!a || a === box || !box.contains(a)) return null;
+    const mid = a.closest("[data-mid]");
+    return { mid: mid ? mid.dataset.mid : "", tag: a.tagName, cls: a.className, name: a.getAttribute("aria-label") || a.getAttribute("title") || "" };
+  }
+  function refocus(box, k) {
+    if (!k || box.contains(document.activeElement) && document.activeElement !== box) return;
+    const scope = k.mid ? box.querySelector(`[data-mid="${CSS.escape(k.mid)}"]`) : box;
+    if (!scope) return;
+    const same = [...scope.querySelectorAll(k.tag)].filter((n) => n.className === k.cls);
+    const n = same.find((x) => (x.getAttribute("aria-label") || x.getAttribute("title") || "") === k.name) || (k.mid ? same[0] : null);
+    if (n) n.focus({ preventScroll: true });
+  }
   function drawThread() {
     const box = $("thread");
     if (!S.thread) {
       window.agKit.patch(box, [el("div", { class: "t-head" }, backBtn()), S.threadError ? el("div", { class: "empty" }, S.threadError) : el("div", { class: "t-body" }, placeholders())]);
       return;
     }
+    const k = focusKey(box);
     const t = S.thread.thread;
     const acts = el("div", { class: "t-actions" },
-      t.inbox ? tBtn("done", "Done (E)", () => act("done", [t.id])) : tBtn("inbox", "Move to inbox (Shift+E)", () => act("inbox", [t.id])),
+      t.trash ? tBtn("undo", "Restore (#)", () => act("untrash", [t.id])) : t.spam ? tBtn("inbox", "Not spam (!)", () => act("not_spam", [t.id]))
+        : t.snoozed ? tBtn("inbox", "Unsnooze (Shift+H)", () => act("unsnooze", [t.id]))
+          : t.inbox ? tBtn("done", "Done (E)", () => act("done", [t.id])) : tBtn("inbox", "Move to inbox (Shift+E)", () => act("inbox", [t.id])),
       tBtn("snooze", "Snooze (H)", (e) => snoozePicker([t.id], e.currentTarget)),
       tBtn(t.starred ? "starOn" : "star", t.starred ? "Unstar (S)" : "Star (S)", () => act(t.starred ? "unstar" : "star", [t.id]), { "aria-pressed": String(!!t.starred) }),
       tBtn("label", "Label (L)", (e) => labelPicker([t.id], "label", e.currentTarget), { class: "wide" }),
       tBtn("move", "Move (V)", (e) => labelPicker([t.id], "move", e.currentTarget), { class: "wide" }),
       tBtn("unread", "Mark unread (U)", () => { act("unread", [t.id]); closeThread(); }, { class: "wide" }),
-      tBtn("trash", "Trash (#)", () => act("trash", [t.id])));
-    const head = el("div", { class: "t-head" }, backBtn(), el("div", { class: "t-title" }, el("h1", {}, t.subject || "(no subject)"),
+      t.trash ? "" : tBtn("trash", "Trash (#)", () => act("trash", [t.id])));
+    const head = el("div", { class: `t-head${box.scrollTop > 4 ? " stuck" : ""}` }, backBtn(), el("div", { class: "t-title" }, el("h1", {}, t.subject || "(no subject)"),
       el("div", { class: "t-chips" }, chipsOf(t))), acts);
-    const body = el("div", { class: "t-body" });
+    const main = [];
     const ai = S.thread.ai || {};
     const aiOn = S.settings.ai || {};
     if (aiOn.summaries && (ai.summary || S.triaging.has(t.id))) {
-      body.append(el("div", { class: "summary", role: "note", "aria-label": "AI summary" }, gx(16),
+      main.push(el("div", { class: "summary", role: "note", "aria-label": "AI summary" }, gx(16),
         ai.summary ? el("span", {}, ai.summary) : el("span", { class: "shimmer", "aria-label": "AI is summarizing" })));
     }
     const msgs = t.messages;
-    if (!msgs) { body.append(...placeholders().slice(0, 3)); window.agKit.patch(box, [head, body]); return; }
-    const list = el("div", { class: "msgs" });
-    msgs.forEach((m, i) => list.append(msgEl(m, i === msgs.length - 1)));
-    body.append(list);
-    for (const d of S.thread.drafts || []) body.append(agentDraftCard(d));
-    if (aiOn.replies && (ai.replies || []).length && !(S.thread.drafts || []).length && !(S.compose && S.compose.inline)) {
-      body.append(el("div", { class: "replies", "aria-label": "Suggested replies" }, ai.replies.map((txt) =>
-        el("button", { type: "button", class: "reply-chip", onclick: () => openCompose({ mode: "reply", text: txt }) }, gx(14), txt))));
-    }
-    if (!(S.compose && S.compose.inline)) {
-      body.append(el("button", { type: "button", class: "reply-box", onclick: () => openCompose({ mode: "reply" }) },
+    let reply = null;
+    if (!msgs) main.push(...placeholders().slice(0, 3));
+    else {
+      const list = el("div", { class: "msgs" });
+      msgs.forEach((m, i) => list.append(msgEl(m, i === msgs.length - 1)));
+      main.push(list);
+      for (const d of S.thread.drafts || []) main.push(agentDraftCard(d));
+      if (aiOn.replies && (ai.replies || []).length && !(S.thread.drafts || []).length && !(S.compose && S.compose.inline)) {
+        main.push(el("div", { class: "replies", "aria-label": "Suggested replies" }, ai.replies.map((txt) =>
+          el("button", { type: "button", class: "reply-chip", onclick: () => openCompose({ mode: "reply", text: txt }) }, gx(14), txt))));
+      }
+      reply = S.compose && S.compose.inline ? S.compose.node : el("button", { type: "button", class: "reply-box", onclick: () => openCompose({ mode: "reply" }) },
         icon("reply", 15), el("span", { class: "grow" }, `Reply to ${nameOf(lastInbound(msgs).from) || "this thread"}…`),
-        el("kbd", {}, "R"), el("kbd", {}, "A"), el("kbd", {}, "F")));
-    } else body.append(S.compose.node);
-    box.replaceChildren(head, body);
-    box.onscroll = () => head.classList.toggle("stuck", box.scrollTop > 4);
+        el("kbd", {}, "R"), el("kbd", {}, "A"), el("kbd", {}, "F"));
+    }
+    // the head and what is read drawn again; the reply below kept where it is (a reply being written never moved)
+    let body = box.querySelector(":scope > .t-body.live");
+    if (!body) {
+      body = el("div", { class: "t-body live" }, el("div", { class: "t-main" }), el("div", { class: "t-reply" }));
+      box.replaceChildren(head, body);
+    } else box.querySelector(":scope > .t-head").replaceWith(head);
+    body.querySelector(".t-main").replaceChildren(...main);
+    const slot = body.querySelector(".t-reply");
+    if (!reply) slot.replaceChildren();
+    else if (slot.firstChild !== reply || slot.childNodes.length !== 1) slot.replaceChildren(reply);
+    box.onscroll = () => { const h = box.querySelector(":scope > .t-head"); if (h) h.classList.toggle("stuck", box.scrollTop > 4); };
+    refocus(box, k);
   }
   function backBtn() {
     return el("button", { type: "button", class: "icon-btn back", "aria-label": "Back to the list (Esc)", title: "Back (Esc)", onclick: () => closeThread() }, icon("back"));
@@ -555,7 +599,9 @@ pictures blocked until "Show images"). Links open through Galaxia (galaxia.ui.li
   function msgEl(m, last) {
     const folded = S.folded.has(m.id) && !last;
     const to = [...(m.to || []), ...(m.cc || [])].map((p) => (isMe(p) ? "me" : nameOf(p))).join(", ");
-    const head = el("div", { class: "msg-head", onclick: () => { if (S.folded.has(m.id)) S.folded.delete(m.id); else if (!last) S.folded.add(m.id); drawThread(); } },
+    const fold = () => { if (S.folded.has(m.id)) S.folded.delete(m.id); else if (!last) S.folded.add(m.id); drawThread(); const h = document.querySelector(`[data-mid="${CSS.escape(m.id)}"] .msg-head`); if (h) h.focus({ preventScroll: true }); };
+    const head = el("div", { class: "msg-head", ...(last ? {} : { role: "button", tabindex: "0", "aria-expanded": String(!folded), "aria-label": `${folded ? "Show" : "Fold"} the message from ${nameOf(m.from)}` }),
+      onclick: fold, onkeydown: (e) => { if (!last && (e.key === "Enter" || e.key === " ")) { e.preventDefault(); e.stopPropagation(); fold(); } } },
       face(m.from), el("div", { class: "msg-who" }, el("span", { class: "nm" }, m.mine ? "Me" : nameOf(m.from)),
         folded ? "" : el("span", { class: "ad" }, m.from && m.from.address ? `<${m.from.address}>` : ""),
         el("div", { class: "to" }, `to ${to || "—"}`)),
@@ -780,30 +826,34 @@ pictures blocked until "Show images"). Links open through Galaxia (galaxia.ui.li
       }
     }
     drawList(); if (S.open) drawThread();
+    const asked = post("act", { action, threads: ids, label: opts.label || "", until: opts.until || null });
+    // its Undo offered at once, as the list changed at once (it waits for the change itself to be done)
+    const n = ids.length > 1 ? ` ${ids.length} threads` : "";
+    const word = action === "snooze" ? `Snoozed until ${W.ahead(new Date(opts.until * 1000))}` : action === "label" || action === "move" ? `${DID[action]} ${opts.labelName || ""}` : DID[action];
+    const entry = opts.quiet ? null : pushUndo(`${word}${n}`, async () => {
+      const u = (await asked).undo;
+      if (!u || !u.action) return;
+      await post("act", { action: u.action, threads: u.threads, label: u.label || "", until: u.until || null });
+      await loadList({ cachedOnly: !isSplit(S.view) });
+    });
     let got;
     try {
-      got = await post("act", { action, threads: ids, label: opts.label || "", until: opts.until || null });
+      got = await asked;
     } catch (e) {
       S.rows = before; S.cur = cur;
+      if (entry) { S.undos = S.undos.filter((x) => x !== entry); const t = document.querySelector('#toasts [data-id="undo"]'); if (t) t.remove(); }
       drawList();
       toast(`Couldn't do that: ${why(e)}`);
       return;
     }
     if (got.rows) { mergeRows(got.rows.filter((r) => !gone || !ids.includes(r.id) || belongs(r) !== false)); drawList(); if (S.open) drawThread(); }
-    if (opts.quiet) return;
-    const n = ids.length > 1 ? ` ${ids.length} threads` : "";
-    const word = action === "snooze" ? `Snoozed until ${W.ahead(new Date(opts.until * 1000))}` : action === "label" || action === "move" ? `${DID[action]} ${opts.labelName || ""}` : DID[action];
-    pushUndo(`${word}${n}`, async () => {
-      const u = got.undo;
-      if (!u || !u.action) return;
-      await post("act", { action: u.action, threads: u.threads, label: u.label || "", until: u.until || null });
-      await loadList({ cachedOnly: !isSplit(S.view) });
-    });
   }
   function pushUndo(text, run) {
-    S.undos.push({ text, run });
+    const entry = { text, run };
+    S.undos.push(entry);
     if (S.undos.length > 20) S.undos.shift();
     toast(text, { id: "undo", action: "Undo", key: "Z", run: () => undo() });   // (one at a time: the latest)
+    return entry;
   }
   async function undo() {
     const u = S.undos.pop();
@@ -998,9 +1048,13 @@ pictures blocked until "Show images"). Links open through Galaxia (galaxia.ui.li
   function fromOptions(a) {
     return a.send_as && a.send_as.length ? a.send_as : a.address ? [{ address: a.address, name: a.name }] : [];
   }
+  let pendingReply = null;
   function openCompose(opts) {
-    if (S.compose) closeCompose(true);
     const mode = opts.mode || "new";
+    // a reply asked for while its thread is still loading: opened once it has (its recipients and From come from it)
+    if (mode !== "new" && S.open && !(S.thread && S.thread.thread.messages) && !opts.prefill) { pendingReply = opts; return; }
+    pendingReply = null;
+    if (S.compose) closeCompose(true);
     const inline = mode !== "new" && !!S.open && !!(S.thread && S.thread.thread.messages);
     const base = mode === "new" ? {} : replyDefaults(mode);
     const pre = opts.prefill || {};
@@ -1034,6 +1088,9 @@ pictures blocked until "Show images"). Links open through Galaxia (galaxia.ui.li
       document.execCommand("insertText", false, t);
     });
     C.node = inline ? el("section", { class: "compose inline", "aria-label": "Reply" }) : $("compose");
+    C.node.onkeydown = (e) => {          // Esc in any of its fields: closed (the draft kept); a picker's own Esc comes first
+      if (e.key === "Escape" && !e.defaultPrevented && S.compose === C && $("pop").hidden) { e.preventDefault(); e.stopPropagation(); closeCompose(true); }
+    };
     drawCompose();
     if (inline) { $("compose").hidden = true; drawThread(); }
     else C.node.hidden = false;
@@ -1098,7 +1155,7 @@ pictures blocked until "Show images"). Links open through Galaxia (galaxia.ui.li
       if (!v) { closeSug(); return; }
       let got = [];
       try { got = (await get(`contacts?${q({ q: v })}`)).contacts || []; } catch { /* none */ }
-      if (input.value.trim() !== v) return;
+      if (input.value.trim() !== v || document.activeElement !== input) return;   // (typed on, or gone elsewhere)
       items = got.filter((c) => !C[key].some((x) => x.address === c.address)).slice(0, 6);
       at = 0;
       if (!items.length) { closeSug(); return; }
@@ -1106,7 +1163,6 @@ pictures blocked until "Show images"). Links open through Galaxia (galaxia.ui.li
       sug = el("div", { class: "suggest", role: "listbox" }, items.map((c, k) => el("button", { type: "button", role: "option", "aria-selected": String(k === at),
         onmousedown: (e) => { e.preventDefault(); commit({ name: c.name, address: c.address }); } }, el("span", {}, c.name || c.address), c.name ? el("span", { class: "a" }, c.address) : "")));
       draw();
-      input.focus();
     };
     input.addEventListener("input", () => { clearTimeout(timer); timer = setTimeout(showSug, 120); });
     input.addEventListener("keydown", (e) => {
@@ -1142,7 +1198,7 @@ pictures blocked until "Show images"). Links open through Galaxia (galaxia.ui.li
     const n = C.node;
     const title = { new: "New message", reply: "Reply", reply_all: "Reply all", forward: "Forward" }[C.mode];
     const head = el("div", { class: "c-head" }, el("span", {}, C.agent_draft ? `${title} · draft by an agent` : title), el("span", { class: "grow" }),
-      C.inline ? "" : iconBtn("x", "Close (Esc)", () => closeCompose(true)));
+      iconBtn("x", C.inline ? "Close, keeping the draft (Esc)" : "Close (Esc)", () => closeCompose(true)));
     const fields = [];
     const froms = S.accounts.flatMap((a) => fromOptions(a).map((x) => [a, x]));
     if (froms.length > 1) {      // From: each account's addresses (Gmail's sendAs), grouped by account
@@ -1218,10 +1274,27 @@ pictures blocked until "Show images"). Links open through Galaxia (galaxia.ui.li
     const C = S.compose;
     openPop(() => {
       const opts = [[1, "1 day"], [2, "2 days"], [3, "3 days"], [7, "1 week"], [0, "Don't remind me"]];
-      const input = el("input", { type: "text", placeholder: "Remind me if no reply in…", "aria-label": "Remind me if no reply in" });
-      const list = el("div", { class: "opts" }, opts.map(([d, label], k) => el("button", { type: "button", class: "opt", "aria-selected": String(k === 0), onclick: () => { closePop(); C.remind = d; drawCompose(); } },
-        el("span", { class: "nm" }, label), C.remind === d && d ? el("span", { class: "on" }, icon("check", 14)) : "")));
-      listNav(input, () => [...list.querySelectorAll(".opt")], (o) => o && o.click());
+      const input = el("input", { type: "text", placeholder: "Remind me if no reply in… “4 days”, “2 weeks”", "aria-label": "Remind me if no reply in" });
+      const list = el("div", { class: "opts" });
+      const pick = (d) => { closePop(); C.remind = d; drawCompose(); };
+      // what is typed: a number of days or weeks ("4", "4 days", "2 weeks"), or the presets it matches
+      const typed = () => {
+        const v = input.value.trim().toLowerCase();
+        const n = v.match(/^(\d{1,3})\s*(d|day|days|w|wk|week|weeks)?$/);
+        return n ? Number(n[1]) * (/^w/.test(n[2] || "") ? 7 : 1) : null;
+      };
+      const draw = () => {
+        const v = input.value.trim().toLowerCase(), n = typed();
+        const shown = opts.filter(([, label]) => !v || n !== null || label.toLowerCase().includes(v));
+        if (n !== null && n > 0 && n <= 90 && !opts.some(([d]) => d === n)) shown.unshift([n, `${n} day${n === 1 ? "" : "s"}`]);
+        if (n !== null) shown.sort((a, b) => (a[0] === n ? -1 : b[0] === n ? 1 : 0));
+        list.replaceChildren(...shown.map(([d, label], k) => el("button", { type: "button", class: "opt", "aria-selected": String(k === 0), onclick: () => pick(d) },
+          el("span", { class: "nm" }, label), C.remind === d && d ? el("span", { class: "on" }, icon("check", 14)) : "")));
+        nav.reset();
+      };
+      const nav = listNav(input, () => [...list.querySelectorAll(".opt")], (o) => o && o.click());
+      input.addEventListener("input", draw);
+      draw();
       return [el("h3", {}, "Remind me if no reply"), input, list];
     }, anchor);
   }
@@ -1398,7 +1471,7 @@ pictures blocked until "Show images"). Links open through Galaxia (galaxia.ui.li
     const cmds = [
       { name: "Compose", key: "C", run: () => openCompose({ mode: "new" }) },
       { name: "Search", key: "/", run: () => startSearch() },
-      { name: "Ask AI about your mail", key: "?", run: () => openAsk(), ai: true },
+      { name: "Ask AI about your mail", key: "?", run: () => openAsk(), ai: true, when: () => (S.settings.ai || {}).ask },
       { name: "Mark done", key: "E", run: () => act("done", t()), when: () => t().length },
       { name: "Move to inbox (not done)", key: "Shift E", run: () => act("inbox", t()), when: () => t().length },
       { name: "Snooze", key: "H", run: () => snoozePicker(t(), null), when: () => t().length },
@@ -1406,8 +1479,11 @@ pictures blocked until "Show images"). Links open through Galaxia (galaxia.ui.li
       { name: "Mark read / unread", key: "U", run: () => toggleRead(t()), when: () => t().length },
       { name: "Label", key: "L", run: () => labelPicker(t(), "label", null), when: () => t().length },
       { name: "Move to label", key: "V", run: () => labelPicker(t(), "move", null), when: () => t().length },
-      { name: "Trash", key: "#", run: () => act("trash", t()), when: () => t().length },
-      { name: "Mark as spam", key: "!", run: () => act("spam", t()), when: () => t().length },
+      { name: "Trash", key: "#", run: () => act("trash", t()), when: () => t().length && !rowsOf(t()).every((r) => r.trash) },
+      { name: "Restore from Trash", key: "#", run: () => act("untrash", t()), when: () => t().length && rowsOf(t()).some((r) => r.trash) },
+      { name: "Mark as spam", key: "!", run: () => act("spam", t()), when: () => t().length && !rowsOf(t()).every((r) => r.spam) },
+      { name: "Not spam", key: "!", run: () => act("not_spam", t()), when: () => t().length && rowsOf(t()).some((r) => r.spam) },
+      { name: "Unsnooze", key: "Shift H", run: () => act("unsnooze", t()), when: () => t().length && rowsOf(t()).some((r) => r.snoozed) },
       { name: "Reply", key: "R", run: () => openCompose({ mode: "reply" }), when: () => open },
       { name: "Reply all", key: "A", run: () => openCompose({ mode: "reply_all" }), when: () => open },
       { name: "Forward", key: "F", run: () => openCompose({ mode: "forward" }), when: () => open },
@@ -1586,7 +1662,7 @@ pictures blocked until "Show images"). Links open through Galaxia (galaxia.ui.li
         const got = await post("connect", {});
         S.setup = got.setup; S.accounts = got.setup.accounts || S.accounts;
         toast(`Added ${shown(acct(got.added))}`);
-        await reload(S.screen ? "accounts" : "");
+        if (S.screen) showScreen(() => settingsScreen("keep"));   // (everything is read again on the backend's word)
       } catch (e) { toast(why(e)); }
       return;
     }
@@ -1680,7 +1756,7 @@ pictures blocked until "Show images"). Links open through Galaxia (galaxia.ui.li
           removing = "";
           const got = await acctPost("account/remove", { account: a.key }, `Removed ${a.address}.`);
           if (got && !(got.setup.accounts || []).length) { S.rows = []; showScreen(setupScreen); return; }
-          if (got) { if (S.scope === a.key) S.scope = "all"; await reload("accounts"); }
+          if (got && S.scope === a.key) S.scope = "all";
         } }, "Remove"),
         el("button", { type: "button", class: "btn quiet", onclick: () => { removing = ""; showScreen(() => settingsScreen("keep")); } }, "Cancel")) : "";
       return el("div", { class: "acct-row", "data-account": a.key },
@@ -1718,6 +1794,10 @@ pictures blocked until "Show images"). Links open through Galaxia (galaxia.ui.li
     S.cur = Math.max(0, Math.min(S.rows.length - 1, S.cur + d));
     drawList();
   }
+  // # and ! undo themselves on a thread already in Trash or Spam: Restore, Not spam
+  function rowsOf(ids) { return [...S.rows.filter((r) => ids.includes(r.id)), ...(S.thread && ids.includes(S.thread.thread.id) ? [S.thread.thread] : [])]; }
+  function toggleTrash(ids) { const rs = rowsOf(ids); act(rs.length && rs.every((r) => r.trash) ? "untrash" : "trash", ids); }
+  function toggleSpam(ids) { const rs = rowsOf(ids); act(rs.length && rs.every((r) => r.spam) ? "not_spam" : "spam", ids); }
   function toggleStar() {
     const ids = targets();
     const rows = S.rows.filter((r) => ids.includes(r.id));
@@ -1752,6 +1832,9 @@ pictures blocked until "Show images"). Links open through Galaxia (galaxia.ui.li
     }
     if (S.screen && e.key !== "?") return;
     const k = e.key;
+    // a focused button, link or control keeps Tab (focus moves on), Enter and Space (it is pressed): not the list's keys
+    const control = e.target && e.target.closest && e.target.closest("button, a[href], select, summary, [role=button], [role=switch], [role=radio], [tabindex]:not(#main):not(#list):not(#thread)");
+    if (control && (k === "Tab" || k === "Enter" || k === " ")) return;
     if (gPending && Date.now() - gPending < 1200) {
       gPending = 0;
       const to = { i: "inbox", s: "starred", t: "sent", d: "drafts", e: "done", h: "snoozed", "!": "spam" }[k.toLowerCase()];
@@ -1761,7 +1844,7 @@ pictures blocked until "Show images"). Links open through Galaxia (galaxia.ui.li
     const run = {
       j: () => move(1), ArrowDown: () => move(1), k: () => move(-1), ArrowUp: () => move(-1),
       Enter: () => { if (!S.open && S.rows[S.cur]) openRow(S.rows[S.cur]); }, o: () => { if (!S.open && S.rows[S.cur]) openRow(S.rows[S.cur]); },
-      e: () => act("done", t), E: () => act("inbox", t), "#": () => act("trash", t), "!": () => act("spam", t),
+      e: () => act("done", t), E: () => act("inbox", t), "#": () => toggleTrash(t), "!": () => toggleSpam(t), H: () => act("unsnooze", t),
       s: () => toggleStar(), u: () => { toggleRead(t); }, U: () => toggleRead(t),
       h: () => snoozePicker(t, null), l: () => labelPicker(t, "label", null), v: () => labelPicker(t, "move", null),
       z: () => undo(), "/": () => startSearch(), c: () => openCompose({ mode: "new" }),
@@ -1773,7 +1856,7 @@ pictures blocked until "Show images"). Links open through Galaxia (galaxia.ui.li
       "[": () => toggleNav(),
     }[k];
     if (!run) return;
-    if (["e", "E", "#", "!", "s", "u", "U", "h", "l", "v"].includes(k) && !t.length) return;
+    if (["e", "E", "#", "!", "s", "u", "U", "h", "H", "l", "v"].includes(k) && !t.length) return;
     e.preventDefault();
     run();
   });
@@ -1786,6 +1869,10 @@ pictures blocked until "Show images"). Links open through Galaxia (galaxia.ui.li
   $("settings-btn").append(icon("gear"));
   $("settings-btn").addEventListener("click", () => (S.screen ? hideScreen() : showSettings()));
   window.addEventListener("resize", () => { if (S.open) drawSide(); });
+  // narrow: the folders lie over the list; a click beside them closes them
+  $("body").addEventListener("pointerdown", (e) => {
+    if (window.innerWidth <= 760 && S.navOpen && !$("nav").contains(e.target) && !$("nav-btn").contains(e.target)) toggleNav(false);
+  });
 
   // ---------------------------------------------------------------- what the backend tells
   galaxia.ui.onMessage((x) => {
@@ -1817,10 +1904,10 @@ pictures blocked until "Show images"). Links open through Galaxia (galaxia.ui.li
         }
         if (x.toast) toast(x.toast);
         drawBar(); drawNav(); drawList();
-        if (S.open && x.rows && x.rows.some((r) => r.id === S.open)) openThread(S.open);
+        if (S.open && x.rows && x.rows.some((r) => r.id === S.open)) openThread(S.open, { keep: true });
         break;
       }
-      case "new": drawBar(); drawNav(); if (isSplit(S.view) || S.view === "inbox") loadList({ cachedOnly: true }); if (S.open === x.thread) openThread(S.open); break;
+      case "new": drawBar(); drawNav(); if (isSplit(S.view) || S.view === "inbox") loadList({ cachedOnly: true }); if (S.open === x.thread) openThread(S.open, { keep: true }); break;
       case "triaging": S.triaging = new Set(x.threads || []); drawList(); if (S.open) drawThread(); break;
       case "draft": {
         const d = x.draft;
@@ -1841,7 +1928,7 @@ pictures blocked until "Show images"). Links open through Galaxia (galaxia.ui.li
         S.held = S.held.filter((y) => y.id !== x.held.id);
         sentToast(x.held);
         mergeRows(x.rows); drawNav(); drawList();
-        if (S.open && x.rows && x.rows.some((r) => r.id === S.open)) openThread(S.open);
+        if (S.open && x.rows && x.rows.some((r) => r.id === S.open)) openThread(S.open, { keep: true });
         break;
       }
       case "written": written(x); break;
@@ -1850,7 +1937,7 @@ pictures blocked until "Show images"). Links open through Galaxia (galaxia.ui.li
         if (a) { a.answer = x.answer; a.rows = x.rows || []; drawAsk(); }
         break;
       }
-      case "settings": S.settings = x.settings; if (x.splits) S.splits = x.splits; drawBar(); drawList(); if (S.open) drawThread(); break;
+      case "settings": S.settings = x.settings; if (x.splits) S.splits = x.splits; drawBar(); drawList(); if (S.open) drawThread(); if (!(S.settings.ai || {}).ask && !$("askpane").hidden) closeAsk(); break;
       case "labels": S.labels = x.labels || []; if (x.setup) { S.setup = x.setup; S.accounts = x.setup.accounts || S.accounts; } drawNav(); break;
       case "agents": S.attached = x.attached || []; break;
       case "reset": S.rows = []; S.drafts.clear(); S.held = []; S.undos = []; S.scope = ""; closeThread(false); reload(); break;
@@ -1878,6 +1965,13 @@ pictures blocked until "Show images"). Links open through Galaxia (galaxia.ui.li
     window.agKit.patch($("compact"), [icon("unread", 15), el("span", { class: "n" }, imp.unread ? `${imp.unread} unread` : "Inbox zero"),
       el("span", { class: "who" }, imp.unread ? `in Important${senders.length ? ` · ${senders.join(", ")}` : ""}` : "Important is clear")]);
   }
+  // the small form pressed (or Enter on it): whole again, as Galaxia's own small forms are
+  const whole = () => { if (S.mode === "compact") galaxia.ui.setMode("whole").catch(() => {}); };
+  $("compact").setAttribute("role", "button");
+  $("compact").setAttribute("tabindex", "0");
+  $("compact").setAttribute("aria-label", "Show Mail whole");
+  $("compact").addEventListener("click", whole);
+  $("compact").addEventListener("keydown", (e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); whole(); } });
   galaxia.ui.mode((mode) => {
     S.mode = mode;
     $("app").classList.toggle("is-compact", mode === "compact");
@@ -1904,6 +1998,7 @@ pictures blocked until "Show images"). Links open through Galaxia (galaxia.ui.li
     S.triaging = new Set(got.triaging || []);
     drawBar(); drawNav();
     if (S.setup.provider !== "sample" && !S.accounts.length) { showScreen(setupScreen); return; }
+    if (!S.accounts.length) { showSettings("accounts"); return; }      // (the sample, every account removed)
     if (!S.splits.some((s) => `split:${s.id}` === S.view) && isSplit(S.view)) S.view = "split:important";
     if (S.view.startsWith("label:") && !labelOf(S.view).lb) S.view = "split:important";
     await go(S.view);

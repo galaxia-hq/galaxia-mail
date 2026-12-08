@@ -1111,7 +1111,7 @@ class Mail:
             "subject": (msgs[0].get("subject") if msgs else "") or "(no subject)",
             "snippet": (last.get("snippet") or " ".join((last.get("text") or "").split())[:160]) if last else "",
             "who": names[:4], "from": (inbound[-1] if inbound else last).get("from") if last else {},
-            "count": len(msgs), "unread": "UNREAD" in labels, "starred": "STARRED" in labels,
+            "count": len(shown_messages(t)), "unread": "UNREAD" in labels, "starred": "STARRED" in labels,
             "attachments": any(a for m in msgs for a in m.get("attachments") or [] if not a.get("inline")),
             "labels": user_labels, "last": max((m.get("date") or 0 for m in msgs), default=0),
             "split": self.split_of(t, ai, labels), "marks": marks,

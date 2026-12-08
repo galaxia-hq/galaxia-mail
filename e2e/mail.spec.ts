@@ -2,33 +2,13 @@
 // a thread opened and marked done and undone, a snooze in words, a message written and sent with undo, an agent's
 // draft sent by the user, the command palette, search, Ask AI answered by the app's agent, and HTML mail kept in a
 // sandboxed frame.
-import type { FrameLocator, Page } from "@playwright/test";
 import { expect, modKey, test } from "./galaxia/test";
-import { GATHERER, open } from "./galaxia/home";
-import { alone, appPost, kitLoaded, openApp } from "./galaxia/app-panels";
+import { alone, appPost } from "./galaxia/app-panels";
+import { opened, tool } from "./mail";
 
 test.afterEach(async ({ page }) => {
   await alone(page, "mail", false);
 });
-
-async function opened(page: Page): Promise<{ panel: FrameLocator; instance: string }> {
-  await alone(page, "mail");
-  await open(page);
-  const mail = await openApp(page, "Mail", "mail");
-  await kitLoaded(mail.panel);
-  await appPost(mail.panel, mail.instance, "sample/reset"); // (each test from the same sample mailbox)
-  await expect(mail.panel.locator("#list .row").first()).toContainText("Q3 budget: final numbers");
-  await mail.panel.locator(".list-head h2").click(); // (the keyboard's: the panel's frame focused)
-  return mail;
-}
-
-async function tool(page: Page, instance: string, name: string, args: object) {
-  const got = await (
-    await page.request.post("/api/apps/call", { data: { app: "mail", gatherer: GATHERER, instance, tool: name, args } })
-  ).json();
-  expect(got.isError, JSON.stringify(got)).toBeFalsy();
-  return got;
-}
 
 test("Mail: the split inbox by keyboard, a thread opened, done and undone, and a snooze in words", async ({ page }) => {
   const { panel } = await opened(page);
