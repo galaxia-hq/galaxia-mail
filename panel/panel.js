@@ -1,0 +1,1714 @@
+/* The Mail panel: the user's Gmail, Superhuman-style -- splits across the top, the folders beside, the list or the open
+thread, the sender beside that; keyboard-first, with a command palette (⌘K). What a message says is drawn as DOM nodes
+from its text, never as HTML; a message's HTML is drawn in a sandboxed frame (srcdoc, no scripts, a strict CSP, remote
+pictures blocked until "Show images"). Links open through Galaxia (galaxia.ui.link). It reaches its backend
+(galaxia_mail/backend.py) with galaxia.request, and is told what changed with galaxia.ui.onMessage. */
+(async function () {
+  "use strict";
+  const galaxia = await Galaxia.connect();
+  const W = window.MailWhen;
+  const $ = (id) => document.getElementById(id);
+  const el = (...a) => window.agKit.el(...a);
+  const get = (path) => galaxia.request(path);
+  const post = (path, body) => galaxia.request(path, body || {});
+  const q = (o) => Object.entries(o).filter(([, v]) => v !== undefined && v !== null && v !== "").map(([k, v]) => `${k}=${encodeURIComponent(v)}`).join("&");
+  const keep = {
+    get(k, d) { try { const v = localStorage.getItem(`mail:${galaxia.instance.id}:${k}`); return v === null ? d : JSON.parse(v); } catch { return d; } },
+    set(k, v) { try { localStorage.setItem(`mail:${galaxia.instance.id}:${k}`, JSON.stringify(v)); } catch { /* storage off */ } },
+  };
+  const mac = /Mac|iPhone|iPad/.test(navigator.platform || navigator.userAgent);
+  const MOD = mac ? "⌘" : "Ctrl+";
+
+  // ---------------------------------------------------------------- icons
+  const P = 'fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"';
+  const SVG = {
+    menu: `<path d="M3 4.5h10M3 8h10M3 11.5h10"/>`,
+    search: `<circle cx="7" cy="7" r="4.2"/><path d="M10.2 10.2 13.5 13.5"/>`,
+    spark: `<path d="M8 1.8 9.3 6.2 13.7 7.5 9.3 8.8 8 13.2 6.7 8.8 2.3 7.5 6.7 6.2z" fill="currentColor" stroke="none"/><path d="M13 1.5v2.6M11.7 2.8h2.6" />`,
+    gear: `<circle cx="8" cy="8" r="2.1"/><path d="M8 1.8v1.6M8 12.6v1.6M1.8 8h1.6M12.6 8h1.6M3.6 3.6l1.1 1.1M11.3 11.3l1.1 1.1M3.6 12.4l1.1-1.1M11.3 4.7l1.1-1.1"/>`,
+    done: `<path d="M3.2 8.4 6.4 11.4 12.8 4.8"/>`,
+    snooze: `<circle cx="8" cy="8.6" r="5.2"/><path d="M8 5.8v2.8l1.9 1.3M3 2.6 4.6 1.4M13 2.6 11.4 1.4"/>`,
+    star: `<path d="M8 2.2l1.75 3.6 3.95.55-2.86 2.77.68 3.93L8 11.2l-3.52 1.85.68-3.93L2.3 6.35l3.95-.55z"/>`,
+    starOn: `<path d="M8 2.2l1.75 3.6 3.95.55-2.86 2.77.68 3.93L8 11.2l-3.52 1.85.68-3.93L2.3 6.35l3.95-.55z" fill="currentColor"/>`,
+    trash: `<path d="M3 4.5h10M6.2 4.5V3h3.6v1.5M4.4 4.5l.6 8.5h6l.6-8.5"/>`,
+    label: `<path d="M2.5 3.5v4l6 6 5-5-6-6h-4z"/><circle cx="5.3" cy="5.8" r=".9" fill="currentColor"/>`,
+    move: `<path d="M2 4.5h4.2L7.6 6H14v6.5H2z"/><path d="M7 9.2h4M9.5 7.6l1.6 1.6-1.6 1.6"/>`,
+    unread: `<rect x="2.2" y="3.5" width="11.6" height="9" rx="1.6"/><path d="M2.8 4.5 8 8.6l5.2-4.1"/>`,
+    back: `<path d="M13 8H3.5M7.5 4 3.5 8l4 4"/>`,
+    reply: `<path d="M6.5 4 2.8 7.6l3.7 3.6"/><path d="M3 7.6h6.2c2.6 0 4.3 1.6 4.3 4.4"/>`,
+    replyAll: `<path d="M8.5 4 4.8 7.6l3.7 3.6M5.5 4 1.8 7.6l3.7 3.6"/><path d="M5 7.6h5.2c2.6 0 4 1.6 4 4.4"/>`,
+    forward: `<path d="M9.5 4l3.7 3.6-3.7 3.6"/><path d="M13 7.6H6.8c-2.6 0-4.3 1.6-4.3 4.4"/>`,
+    clip: `<path d="M13 7.4 8 12.4a3.1 3.1 0 01-4.4-4.4l5.4-5.4a2 2 0 012.9 2.9L6.6 10.8a1 1 0 01-1.4-1.4l4.8-4.8"/>`,
+    x: `<path d="M4 4l8 8M12 4l-8 8"/>`,
+    send: `<path d="M2.5 8 13.5 2.8 10 13.2 7.6 8.6z"/><path d="M7.6 8.6 13.5 2.8"/>`,
+    bold: `<path d="M5 3h3.6a2.4 2.4 0 010 4.8H5zM5 7.8h4.2a2.6 2.6 0 010 5.2H5z" stroke-width="1.7"/>`,
+    italic: `<path d="M9.8 3H6.6M9.4 13H6.2M8.8 3 7.2 13"/>`,
+    link: `<path d="M6.8 9.2a2.6 2.6 0 003.7 0l2-2a2.6 2.6 0 00-3.7-3.7l-.8.8M9.2 6.8a2.6 2.6 0 00-3.7 0l-2 2a2.6 2.6 0 003.7 3.7l.8-.8"/>`,
+    ul: `<path d="M6 4.5h7.5M6 8h7.5M6 11.5h7.5"/><circle cx="3" cy="4.5" r=".8" fill="currentColor"/><circle cx="3" cy="8" r=".8" fill="currentColor"/><circle cx="3" cy="11.5" r=".8" fill="currentColor"/>`,
+    ol: `<path d="M6.5 4.5H14M6.5 8H14M6.5 11.5H14M2.4 3.6l.9-.5v3M2.3 9.4c.2-.6 1.6-.7 1.6.1 0 .6-1.6 1.2-1.6 1.9h1.7"/>`,
+    bell: `<path d="M4 11.2V7.4a4 4 0 018 0v3.8l1.1 1.2H2.9z"/><path d="M6.6 14a1.5 1.5 0 002.8 0"/>`,
+    clock: `<circle cx="8" cy="8" r="5.8"/><path d="M8 4.8V8l2.2 1.4"/>`,
+    inbox: `<path d="M2 9.2 3.8 3.5h8.4L14 9.2V12.5H2z"/><path d="M2 9.2h3.4l.9 1.6h3.4l.9-1.6H14"/>`,
+    sent: `<path d="M2.5 8 13.5 2.8 10 13.2 7.6 8.6z"/>`,
+    draft: `<path d="M3 13h2.6l7.2-7.2-2.6-2.6L3 10.4z"/><path d="M9.2 4.2l2.6 2.6"/>`,
+    spam: `<path d="M8 1.8 13.5 4v3.6c0 3.3-2.3 5.6-5.5 6.6-3.2-1-5.5-3.3-5.5-6.6V4z"/><path d="M8 5v3.4M8 10.6v.2"/>`,
+    archive: `<rect x="2" y="3" width="12" height="3" rx=".8"/><path d="M3 6v6.5h10V6M6.5 8.8h3"/>`,
+    chevron: `<path d="M6 4l4 4-4 4"/>`,
+    down: `<path d="M8 2.5v8M4.5 7l3.5 3.5L11.5 7M3 13.5h10"/>`,
+    plus: `<path d="M8 3v10M3 8h10"/>`,
+    undo: `<path d="M4.5 6.5h5.5a3.5 3.5 0 010 7H7"/><path d="M7 3.5l-3 3 3 3"/>`,
+    expand: `<path d="M9.5 2.5h4v4M6.5 13.5h-4v-4M13.5 2.5 9 7M2.5 13.5 7 9"/>`,
+    person: `<circle cx="8" cy="5.6" r="2.6"/><path d="M3 13.5c.6-2.6 2.6-3.9 5-3.9s4.4 1.3 5 3.9"/>`,
+    doc: `<path d="M4 1.8h5.2L12.5 5v9.2H4z"/><path d="M9 1.8V5h3.5"/>`,
+    reminder: `<path d="M8 2.2a4.6 4.6 0 104.6 4.6"/><path d="M12.6 2.4v3h-3"/><path d="M8 4.6V7l1.6 1"/>`,
+    check: `<path d="M3.5 8.2 6.5 11 12.5 5"/>`,
+  };
+  function icon(name, size = 16) {
+    const t = document.createElement("template");
+    t.innerHTML = `<svg width="${size}" height="${size}" viewBox="0 0 16 16" ${P} aria-hidden="true">${SVG[name] || ""}</svg>`;
+    return t.content.firstChild;
+  }
+  function iconBtn(name, label, onclick, extra = {}) {
+    return el("button", { type: "button", class: "icon-btn", "aria-label": label, title: label, onclick, ...extra }, icon(name));
+  }
+
+  // ---------------------------------------------------------------- names, faces
+  function hue(s) { let h = 7; for (const c of String(s)) h = (h * 31 + c.charCodeAt(0)) >>> 0; return h % 360; }
+  function nameOf(p) { return !p ? "" : p.name || (p.address || "").split("@")[0]; }
+  function initials(name) {
+    const p = String(name || "?").replace(/[^\p{L}\p{N} ]/gu, "").trim().split(/\s+/).filter(Boolean);
+    return ((p[0] || "?")[0] + (p.length > 1 ? p[p.length - 1][0] : "")).toUpperCase();
+  }
+  function face(p, cls = "av") {
+    return el("span", { class: cls, "aria-hidden": "true", style: `--h:${hue((p && p.address) || nameOf(p))}` }, initials(nameOf(p)));
+  }
+  function said(p) { return p ? (p.name ? `${p.name} <${p.address}>` : p.address) : ""; }
+  const me = () => ((S.account && S.account.address) || "").toLowerCase();
+  function bytes(n) { return n < 1024 ? `${n} B` : n < 1048576 ? `${Math.round(n / 1024)} KB` : `${(n / 1048576).toFixed(1)} MB`; }
+
+  // ---------------------------------------------------------------- what the panel holds
+  const S = {
+    setup: null, settings: { ai: {} }, account: {}, labels: [], splits: [], counts: { splits: {} },
+    drafts: new Map(), activity: [], held: [],
+    view: keep.get("view", "split:important"),
+    rows: [], cur: 0, picked: new Set(), anchor: null, loading: false, listError: "",
+    open: null, thread: null, threadError: "", folded: new Set(), shownQuotes: new Set(), shownImages: new Set(),
+    triaging: new Set(), asks: [], compose: null, search: "", searches: [],
+    navOpen: keep.get("nav", window.innerWidth > 900), screen: null, undos: [], mode: "whole", attached: [],
+  };
+  const isSplit = (v) => v.startsWith("split:");
+  const VIEWS = {
+    inbox: ["Inbox", "inbox"], starred: ["Starred", "star"], snoozed: ["Snoozed", "snooze"], reminders: ["Reminders", "reminder"],
+    sent: ["Sent", "sent"], drafts: ["Drafts", "draft"], scheduled: ["Scheduled", "clock"], done: ["Done", "archive"],
+    spam: ["Spam", "spam"], trash: ["Trash", "trash"],
+  };
+  function viewName(v) {
+    if (isSplit(v)) { const s = S.splits.find((x) => `split:${x.id}` === v); return s ? s.name : "Important"; }
+    if (v.startsWith("label:")) { const lb = S.labels.find((x) => `label:${x.id}` === v); return lb ? lb.name : "Label"; }
+    if (v.startsWith("search:")) return `“${v.slice(7)}”`;
+    return (VIEWS[v] || [v])[0];
+  }
+
+  // ---------------------------------------------------------------- the bar and the folders
+  function drawBar() {
+    const box = $("splits");
+    const kids = S.splits.map((s, i) => {
+      const c = (S.counts.splits || {})[s.id] || { total: 0, unread: 0 };
+      const on = S.view === `split:${s.id}` && !S.screen;
+      return el("button", {
+        type: "button", role: "tab", class: `split${c.unread ? " has-unread" : ""}`, "aria-selected": String(on), "data-split": s.id,
+        title: i < 9 ? `${s.name} (Tab / Shift+Tab)` : s.name, onclick: () => go(`split:${s.id}`),
+      }, s.name, el("span", { class: "n" }, c.total ? String(c.total) : ""));
+    });
+    kids.push(el("button", { type: "button", class: "split add", title: "Add a split", "aria-label": "Add a split", onclick: () => showSettings("splits") }, icon("plus", 14)));
+    window.agKit.patch(box, kids);
+  }
+
+  function drawNav() {
+    $("app").classList.toggle("nav-closed", !S.navOpen);
+    $("nav-btn").setAttribute("aria-expanded", String(S.navOpen));
+    const c = S.counts || {};
+    const inboxUnread = Object.values(c.splits || {}).reduce((a, x) => a + (x.unread || 0), 0);
+    const n = { inbox: inboxUnread, snoozed: c.snoozed, reminders: c.reminders, drafts: c.drafts, scheduled: c.scheduled };
+    const item = (v, name, ic, count, extra = {}) => el("button", {
+      type: "button", class: "nav-item", "aria-current": String(S.view === v && !S.screen), onclick: () => { go(v); if (window.innerWidth <= 760) toggleNav(false); }, ...extra,
+    }, ic, el("span", { class: "nm" }, name), el("span", { class: "n" }, count ? String(count) : ""));
+    const kids = [
+      el("div", { class: "nav-head" }, el("button", { type: "button", class: "compose-btn", onclick: () => openCompose({ mode: "new" }) }, icon("draft", 14), "Compose", el("kbd", {}, "C"))),
+      ...Object.entries(VIEWS).map(([v, [name, ic]]) => item(v, name, icon(ic), n[v])),
+    ];
+    if (S.labels.length) {
+      kids.push(el("div", { class: "nav-sec" }, "Labels"));
+      for (const lb of S.labels) kids.push(item(`label:${lb.id}`, lb.name, el("span", { class: "sw", style: lb.color ? `--c:${lb.color}` : "" }), 0));
+    }
+    const foot = el("div", { class: "nav-foot" });
+    if (S.activity.length) {
+      foot.append(el("div", { class: "nav-sec", style: "padding:0 0 4px" }, "Done by agents"));
+      foot.append(el("div", { class: "activity" }, S.activity.slice(0, 4).map((a) => el("div", { class: `act-item${a.undone ? " undone" : ""}` },
+        el("span", { class: "tx" }, a.text), a.undone ? "" : el("button", { type: "button", onclick: () => undoAgent(a.n) }, "Undo")))));
+    }
+    const st = (S.setup && S.setup.status) || "off";
+    const words = { connected: S.setup && S.setup.last_sync ? `Synced ${window.agKit.ago(S.setup.last_sync)}` : "Connected", connecting: "Connecting…",
+      offline: "Offline: showing what's kept", expired: "Signed out: sign in again", error: "Can't reach Gmail", off: "Not connected" }[st] || st;
+    foot.append(el("span", { class: `conn ${st}`, title: (S.setup && S.setup.error) || "" }, el("span", { class: "dot" }), words));
+    if (S.account && S.account.address) foot.append(el("span", {}, S.account.address));
+    kids.push(foot);
+    window.agKit.patch($("nav"), kids);
+  }
+  function toggleNav(open = !S.navOpen) { S.navOpen = open; keep.set("nav", open); drawNav(); }
+
+  // ---------------------------------------------------------------- the list
+  const removesFrom = (action, view) => {
+    if (isSplit(view) || view === "inbox") return ["done", "trash", "spam", "snooze", "move"].includes(action);
+    return ({ starred: ["unstar", "trash"], spam: ["not_spam", "trash"], trash: ["untrash"], done: ["inbox", "trash", "spam"],
+      snoozed: ["unsnooze", "trash"], reminders: ["done", "trash"] }[view] || ["trash"]).includes(action);
+  };
+  function placeholders() {
+    return Array.from({ length: 9 }, (_, i) => el("div", { class: "ph", "aria-hidden": "true" },
+      el("i", { style: `width:${120 + (i * 37) % 60}px` }), el("i", { style: `width:${140 + (i * 53) % 160}px` }), el("i", { style: "flex:1;opacity:.6" })));
+  }
+
+  function rowEl(r, i) {
+    const cur = i === S.cur;
+    const ai = S.settings.ai || {};
+    const useSummary = S.settings.summary_in_list && ai.summaries;
+    const thinking = useSummary && (S.triaging.has(r.id) || r.triaging) && !r.summary;
+    const snip = thinking ? el("span", { class: "shimmer", "aria-label": "AI is summarizing" })
+      : el("span", { class: `snip${useSummary && r.summary ? " ai" : ""}` }, useSummary && r.summary ? r.summary : r.snippet);
+    const chips = [];
+    for (const m of r.marks || []) if (m !== "fyi") chips.push(el("span", { class: `chip mark ${m}` }, MARK[m] || m));
+    if (r.snoozed && S.view === "snoozed") chips.push(el("span", { class: "chip snz" }, icon("snooze", 11), W.short(r.snoozed)));
+    if (r.reminder && S.view === "reminders") chips.push(el("span", { class: "chip snz" }, icon("reminder", 11), W.short(r.reminder)));
+    for (const lb of r.labels || []) if (!S.view.startsWith("label:") || S.view !== `label:${lb.id}`) chips.push(el("span", { class: "chip lb", style: lb.color ? `--c:${lb.color}` : "" }, lb.name));
+    const agentDraft = [...S.drafts.values()].some((d) => d.thread === r.id);
+    const who = r.who && r.who.length ? r.who.join(", ") : nameOf(r.from);
+    const quick = el("span", { class: "quick" },
+      ...(r.inbox ? [quickBtn("done", "Done (E)", () => act("done", [r.id]))] : [quickBtn("inbox", "Move to inbox (Shift+E)", () => act("inbox", [r.id]))]),
+      quickBtn("snooze", "Snooze (H)", (e) => snoozePicker([r.id], e.currentTarget)),
+      quickBtn(r.starred ? "starOn" : "star", r.starred ? "Unstar (S)" : "Star (S)", () => act(r.starred ? "unstar" : "star", [r.id])),
+      quickBtn("trash", "Trash (#)", () => act("trash", [r.id])));
+    return el("div", {
+      class: `row${r.unread ? " unread" : ""}${cur ? " cur" : ""}${S.picked.has(r.id) ? " picked" : ""}`,
+      role: "option", "aria-selected": String(S.picked.has(r.id) || cur), "data-id": r.id, id: `row-${r.id}`,
+      onclick: (e) => rowClick(e, r, i),
+    },
+    el("span", { class: "lead" }, r.unread ? el("span", { class: "unread-dot", title: "Unread" }) : "",
+      el("span", { class: "check", role: "checkbox", "aria-checked": String(S.picked.has(r.id)), "aria-label": "Select", onclick: (e) => { e.stopPropagation(); pick(r.id, i, e.shiftKey); } }, S.picked.has(r.id) ? icon("check", 11) : "")),
+    el("span", { class: "who", title: who }, who, r.count > 1 ? el("span", { class: "cnt" }, String(r.count)) : ""),
+    el("span", { class: "mid" }, el("span", { class: "subj" }, r.subject), chips.slice(0, 2), snip),
+    el("span", { class: "end" }, r.draft || agentDraft ? el("span", { class: `chip ${agentDraft ? "ai-d" : "draft"}` }, agentDraft ? "AI draft" : "Draft") : "",
+      r.attachments ? el("span", { class: "ic", title: "Attachments" }, icon("clip", 13)) : "",
+      r.starred ? el("span", { class: "ic", style: "color:var(--s4)", title: "Starred" }, icon("starOn", 13)) : "",
+      el("span", { class: "t" }, W.rowTime(r.last)), quick));
+  }
+  function quickBtn(ic, label, fn) {
+    return el("button", { type: "button", "aria-label": label, title: label, onclick: (e) => { e.stopPropagation(); fn(e); } }, icon(ic, 15));
+  }
+  const MARK = { needs_reply: "Needs reply", waiting: "Waiting", meeting: "Meeting", fyi: "FYI", no_reply: "No reply yet" };
+
+  function rowClick(e, r, i) {
+    if (e.shiftKey) { pick(r.id, i, true); return; }
+    if (e.metaKey || e.ctrlKey) { pick(r.id, i, false); return; }
+    if (S.picked.size) { pick(r.id, i, false); return; }
+    S.cur = i;
+    openRow(r);
+  }
+  function pick(id, i, range) {
+    if (range && S.anchor !== null) {
+      const [a, b] = [Math.min(S.anchor, i), Math.max(S.anchor, i)];
+      for (let k = a; k <= b; k++) if (S.rows[k]) S.picked.add(S.rows[k].id);
+    } else {
+      if (S.picked.has(id)) S.picked.delete(id); else S.picked.add(id);
+      S.anchor = i;
+    }
+    S.cur = i;
+    drawList();
+  }
+
+  function drawList() {
+    const box = $("list");
+    box.classList.toggle("selecting", S.picked.size > 0);
+    const head = el("div", { class: "list-head" }, el("h2", {}, viewName(S.view)),
+      S.view === "drafts" || S.view === "scheduled" || isSplit(S.view) ? "" : el("span", { class: "sub" }, S.loading ? "" : `${S.rows.length}${S.rows.length >= 100 ? "+" : ""}`),
+      el("span", { class: "grow" }), S.picked.size ? selBar() : "");
+    if (S.view === "scheduled") { drawScheduled(box, head); return; }
+    if (S.loading && !S.rows.length) { window.agKit.patch(box, [head, ...placeholders()]); return; }
+    if (S.listError && !S.rows.length) { window.agKit.patch(box, [head, el("div", { class: "empty" }, S.listError)]); return; }
+    const extra = [];
+    if (S.view === "drafts") {
+      const loose = [...S.drafts.values()].filter((d) => !d.thread);
+      for (const d of loose) extra.push(agentDraftRow(d));
+    }
+    if (!S.rows.length && !extra.length) {
+      window.agKit.patch(box, [head, isSplit(S.view) || S.view === "inbox" ? zero() : el("div", { class: "empty" }, emptyWords())]);
+      return;
+    }
+    const kids = [head, ...extra, ...S.rows.map(rowEl)];
+    window.agKit.patch(box, kids);
+    const c = $(`row-${S.rows[S.cur] && S.rows[S.cur].id}`);
+    if (c) c.scrollIntoView({ block: "nearest" });
+  }
+  function emptyWords() {
+    return { starred: "No starred mail.", snoozed: "Nothing snoozed. Press H on a thread to bring it back later.",
+      reminders: "No reminders. When you send, pick “Remind me” to get a thread back if no one replies.",
+      sent: "Nothing sent yet.", drafts: "No drafts.", done: "Nothing marked done yet.", spam: "No spam. Nice.",
+      trash: "Trash is empty." }[S.view] || (S.view.startsWith("search:") ? "No mail matches." : "Nothing here.");
+  }
+  function selBar() {
+    const ids = [...S.picked];
+    return el("span", { class: "sel-bar" }, el("span", { class: "lbl" }, `${ids.length} selected`),
+      quickBtn("done", "Done (E)", () => act("done", ids)), quickBtn("snooze", "Snooze (H)", (e) => snoozePicker(ids, e.currentTarget)),
+      quickBtn("label", "Label (L)", (e) => labelPicker(ids, "label", e.currentTarget)), quickBtn("unread", "Read / unread (U)", () => toggleRead(ids)),
+      quickBtn("trash", "Trash (#)", () => act("trash", ids)), quickBtn("x", "Clear selection (Esc)", () => { S.picked.clear(); drawList(); }));
+  }
+  function agentDraftRow(d) {
+    return el("div", { class: "row", role: "option", onclick: () => openCompose({ mode: "new", prefill: d, agentDraft: d.id }) },
+      el("span", { class: "lead" }), el("span", { class: "who" }, `To: ${(d.to || []).map(nameOf).join(", ") || "—"}`),
+      el("span", { class: "mid" }, el("span", { class: "subj" }, d.subject || "(no subject)"), el("span", { class: "snip" }, d.text)),
+      el("span", { class: "end" }, el("span", { class: "chip ai-d" }, `Draft by ${d.by_name || "an agent"}`)));
+  }
+  function drawScheduled(box, head) {
+    const items = S.held.filter((h) => h.kind === "later" && h.state === "waiting");
+    if (!items.length) { window.agKit.patch(box, [head, el("div", { class: "empty" }, "Nothing scheduled. In a message, the clock button sends it later.")]); return; }
+    window.agKit.patch(box, [head, ...items.map((h) => {
+      const c = h.data.compose;
+      return el("div", { class: "row", role: "option" }, el("span", { class: "lead" }, icon("clock", 14)),
+        el("span", { class: "who" }, `To: ${(c.to || []).map(nameOf).join(", ")}`),
+        el("span", { class: "mid" }, el("span", { class: "subj" }, c.subject || "(no subject)"), el("span", { class: "snip" }, c.text || "")),
+        el("span", { class: "end" }, el("span", { class: "chip snz" }, W.ahead(h.at)),
+          el("button", { type: "button", class: "btn quiet", onclick: async () => {
+            try { const got = await post("scheduled/cancel", { id: h.id }); S.held = S.held.filter((x) => x.id !== h.id); drawList(); openCompose({ mode: "new", prefill: got.compose }); toast("Unscheduled: it's back in a draft."); } catch (e) { toast(why(e)); }
+          } }, "Edit")));
+    })]);
+  }
+
+  function zero() {
+    const total = Object.values(S.counts.splits || {}).reduce((a, x) => a + (x.total || 0), 0);
+    const art = `<svg viewBox="0 0 340 190" role="img" aria-label="A calm sunrise over hills">
+      <defs><linearGradient id="zs" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="var(--s4)" stop-opacity=".9"/><stop offset="1" stop-color="var(--s2)" stop-opacity=".75"/></linearGradient>
+      <linearGradient id="zk" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="var(--s1)" stop-opacity=".08"/><stop offset="1" stop-color="var(--s4)" stop-opacity=".10"/></linearGradient></defs>
+      <rect x="0" y="0" width="340" height="190" rx="22" fill="url(#zk)"/>
+      <g class="sun"><circle cx="170" cy="118" r="38" fill="url(#zs)"/></g>
+      <path d="M0 132 C60 108 110 112 170 128 C230 144 280 120 340 110 L340 190 L0 190 Z" fill="var(--s3)" fill-opacity=".30"/>
+      <path d="M0 150 C70 132 130 150 190 152 C250 154 300 138 340 136 L340 190 L0 190 Z" fill="var(--s3)" fill-opacity=".45"/>
+      <path d="M0 168 C90 158 160 172 240 168 C290 166 320 160 340 158 L340 190 L0 190 Z" fill="var(--s6)" fill-opacity=".40"/>
+      <path d="M58 52 q6 -5 12 0 q6 -5 12 0" fill="none" stroke="var(--ink-2)" stroke-width="1.4" stroke-linecap="round" opacity=".45"/>
+      <path d="M252 40 q5 -4 10 0 q5 -4 10 0" fill="none" stroke="var(--ink-2)" stroke-width="1.3" stroke-linecap="round" opacity=".35"/></svg>`;
+    const t = document.createElement("template");
+    t.innerHTML = art.trim();
+    const others = total ? `${total} in your other splits.` : "Every split is clear.";
+    return el("div", { class: "zero" }, t.content.firstChild, el("h2", {}, "Inbox zero"),
+      el("p", {}, isSplit(S.view) ? `Nothing left in ${viewName(S.view)}. ${others}` : "You're all caught up."));
+  }
+
+  // a list opened: drawn from what is kept first, then asked again
+  let listAsk = 0;
+  async function go(view, opts = {}) {
+    if (S.compose && !S.compose.inline && opts.keepCompose !== true) { /* a new message stays open over the list */ }
+    S.screen = null;
+    $("screen").hidden = true;
+    closeThread(false);
+    if (view !== S.view) { S.picked.clear(); S.cur = 0; S.rows = []; }
+    S.view = view;
+    if (!view.startsWith("search:")) keep.set("view", view);
+    $("searchbar").hidden = !view.startsWith("search:");
+    drawBar(); drawNav();
+    await loadList(opts);
+    reportView();
+  }
+  async function loadList(opts = {}) {
+    const ask = ++listAsk, view = S.view;
+    S.loading = true; S.listError = "";
+    drawList();
+    try {
+      const got = await get(`list?${q({ view })}`);
+      if (ask !== listAsk) return;
+      if (view === "scheduled") S.held = (S.held || []).filter((h) => h.kind !== "later").concat(got.held || []);
+      else S.rows = got.rows || [];
+      S.loading = false;
+      if (S.cur >= S.rows.length) S.cur = Math.max(0, S.rows.length - 1);
+      drawList();
+      if (!isSplit(view) && !["inbox", "scheduled", "reminders"].includes(view) && !opts.cachedOnly) {
+        const fresh = await get(`list?${q({ view, fresh: 1 })}`);
+        if (ask !== listAsk) return;
+        S.rows = fresh.rows || [];
+        if (S.cur >= S.rows.length) S.cur = Math.max(0, S.rows.length - 1);
+        drawList();
+      }
+    } catch (e) {
+      if (ask !== listAsk) return;
+      S.loading = false; S.listError = why(e);
+      drawList();
+    }
+  }
+  function belongs(r) {
+    const v = S.view;
+    if (isSplit(v)) return r.inbox && !r.spam && !r.trash && `split:${r.split}` === v;
+    if (v === "inbox") return r.inbox && !r.spam && !r.trash;
+    if (v === "starred") return r.starred && !r.trash;
+    if (v === "spam") return r.spam;
+    if (v === "trash") return r.trash;
+    if (v === "done") return !r.inbox && !r.spam && !r.trash;
+    if (v === "snoozed") return !!r.snoozed;
+    if (v.startsWith("label:")) return (r.labels || []).some((lb) => `label:${lb.id}` === v) && !r.trash;
+    return null;    // (sent, drafts, a search: as the list was read)
+  }
+  // rows the backend told: put in place, taken out, or added (in time order) where they belong now
+  function mergeRows(rows) {
+    if (!rows || !rows.length) return;
+    const curId = S.rows[S.cur] && S.rows[S.cur].id;
+    for (const r of rows) {
+      const at = S.rows.findIndex((x) => x.id === r.id);
+      const b = belongs(r);
+      if (at >= 0) {
+        if (b === false) S.rows.splice(at, 1); else S.rows[at] = r;
+      } else if (b === true) {
+        let k = S.rows.findIndex((x) => x.last < r.last);
+        if (k < 0) k = S.rows.length;
+        S.rows.splice(k, 0, r);
+      }
+      if (S.thread && S.thread.thread.id === r.id) Object.assign(S.thread.thread, r);
+    }
+    const k = S.rows.findIndex((x) => x.id === curId);
+    if (k >= 0) S.cur = k;
+    else if (S.cur >= S.rows.length) S.cur = Math.max(0, S.rows.length - 1);
+  }
+
+  // ---------------------------------------------------------------- a thread
+  function openRow(r) {
+    if (S.view === "drafts" && r.count === 0) { openDraftThread(r.id); return; }
+    openThread(r.id);
+  }
+  async function openDraftThread(id) {
+    try {
+      const got = await get(`thread?${q({ id })}`);
+      if (got.own_draft) openCompose({ mode: "new", prefill: got.own_draft, draftId: got.own_draft.draft_id });
+    } catch (e) { toast(why(e)); }
+  }
+  let threadAsk = 0;
+  async function openThread(id, opts = {}) {
+    const ask = ++threadAsk;
+    if (S.compose && S.compose.inline) closeCompose(true);
+    S.open = id; S.threadError = "";
+    const known = S.rows.find((r) => r.id === id);
+    S.thread = known ? { thread: { ...known, messages: null }, ai: {}, drafts: [] } : null;
+    $("list").hidden = true; $("thread").hidden = false; $("searchbar").hidden = true;
+    drawThread();
+    $("thread").scrollTop = 0;
+    try {
+      const got = await get(`thread?${q({ id, fresh: opts.fresh ? 1 : null })}`);
+      if (ask !== threadAsk || S.open !== id) return;
+      S.thread = got;
+      S.open = got.thread.id;
+      const msgs = got.thread.messages;
+      S.folded = new Set(msgs.slice(0, -1).filter((m) => !m.unread).map((m) => m.id));
+      drawThread();
+      if (opts.message) { const m = document.querySelector(`[data-mid="${CSS.escape(opts.message)}"]`); if (m) m.scrollIntoView({ block: "start" }); }
+      if (got.thread.unread) { act("read", [got.thread.id], { quiet: true }); }
+      drawSide();
+      if (got.own_draft && !S.compose) openCompose({ mode: "reply", prefill: got.own_draft, draftId: got.own_draft.draft_id, quietOpen: true });
+    } catch (e) {
+      if (ask !== threadAsk) return;
+      S.threadError = why(e);
+      drawThread();
+    }
+    reportView();
+  }
+  function closeThread(redraw = true) {
+    if (!S.open) return;
+    if (S.compose && S.compose.inline) closeCompose(true);
+    S.open = null; S.thread = null;
+    $("thread").hidden = true; $("side").hidden = true; $("list").hidden = false;
+    $("searchbar").hidden = !S.view.startsWith("search:");
+    if (redraw) { drawList(); reportView(); }
+    $("main").focus({ preventScroll: true });
+  }
+
+  function chipsOf(t) {
+    const out = [];
+    for (const m of t.marks || []) out.push(el("span", { class: `chip mark ${m}` }, MARK[m] || m));
+    if (t.snoozed) out.push(el("span", { class: "chip snz" }, icon("snooze", 11), `Snoozed until ${W.ahead(t.snoozed)}`));
+    if (t.reminder) out.push(el("span", { class: "chip snz" }, icon("reminder", 11), `Remind ${W.ahead(t.reminder)} if no reply`));
+    for (const lb of t.labels || []) out.push(el("span", { class: "chip lb", style: lb.color ? `--c:${lb.color}` : "" }, lb.name));
+    if (t.spam) out.push(el("span", { class: "chip" }, "Spam"));
+    if (t.trash) out.push(el("span", { class: "chip" }, "Trash"));
+    return out;
+  }
+  function drawThread() {
+    const box = $("thread");
+    if (!S.thread) {
+      window.agKit.patch(box, [el("div", { class: "t-head" }, backBtn()), S.threadError ? el("div", { class: "empty" }, S.threadError) : el("div", { class: "t-body" }, placeholders())]);
+      return;
+    }
+    const t = S.thread.thread;
+    const acts = el("div", { class: "t-actions" },
+      t.inbox ? tBtn("done", "Done (E)", () => act("done", [t.id])) : tBtn("inbox", "Move to inbox (Shift+E)", () => act("inbox", [t.id])),
+      tBtn("snooze", "Snooze (H)", (e) => snoozePicker([t.id], e.currentTarget)),
+      tBtn(t.starred ? "starOn" : "star", t.starred ? "Unstar (S)" : "Star (S)", () => act(t.starred ? "unstar" : "star", [t.id]), { "aria-pressed": String(!!t.starred) }),
+      tBtn("label", "Label (L)", (e) => labelPicker([t.id], "label", e.currentTarget), { class: "wide" }),
+      tBtn("move", "Move (V)", (e) => labelPicker([t.id], "move", e.currentTarget), { class: "wide" }),
+      tBtn("unread", "Mark unread (U)", () => { act("unread", [t.id]); closeThread(); }, { class: "wide" }),
+      tBtn("trash", "Trash (#)", () => act("trash", [t.id])));
+    const head = el("div", { class: "t-head" }, backBtn(), el("div", { class: "t-title" }, el("h1", {}, t.subject || "(no subject)"),
+      el("div", { class: "t-chips" }, chipsOf(t))), acts);
+    const body = el("div", { class: "t-body" });
+    const ai = S.thread.ai || {};
+    const aiOn = S.settings.ai || {};
+    if (aiOn.summaries && (ai.summary || S.triaging.has(t.id))) {
+      body.append(el("div", { class: "summary", role: "note", "aria-label": "AI summary" }, el("span", { class: "ic" }, icon("spark", 14)),
+        ai.summary ? el("span", {}, ai.summary) : el("span", { class: "shimmer", "aria-label": "AI is summarizing" })));
+    }
+    const msgs = t.messages;
+    if (!msgs) { body.append(...placeholders().slice(0, 3)); window.agKit.patch(box, [head, body]); return; }
+    const list = el("div", { class: "msgs" });
+    msgs.forEach((m, i) => list.append(msgEl(m, i === msgs.length - 1)));
+    body.append(list);
+    for (const d of S.thread.drafts || []) body.append(agentDraftCard(d));
+    if (aiOn.replies && (ai.replies || []).length && !(S.thread.drafts || []).length && !(S.compose && S.compose.inline)) {
+      body.append(el("div", { class: "replies", "aria-label": "Suggested replies" }, ai.replies.map((txt) =>
+        el("button", { type: "button", class: "reply-chip", onclick: () => openCompose({ mode: "reply", text: txt }) }, el("span", { class: "ic" }, icon("spark", 12)), txt))));
+    }
+    if (!(S.compose && S.compose.inline)) {
+      body.append(el("button", { type: "button", class: "reply-box", onclick: () => openCompose({ mode: "reply" }) },
+        icon("reply", 15), el("span", { class: "grow" }, `Reply to ${nameOf(lastInbound(msgs).from) || "this thread"}…`),
+        el("kbd", {}, "R"), el("kbd", {}, "A"), el("kbd", {}, "F")));
+    } else body.append(S.compose.node);
+    box.replaceChildren(head, body);
+    box.onscroll = () => head.classList.toggle("stuck", box.scrollTop > 4);
+  }
+  function backBtn() {
+    return el("button", { type: "button", class: "icon-btn back", "aria-label": "Back to the list (Esc)", title: "Back (Esc)", onclick: () => closeThread() }, icon("back"));
+  }
+  function tBtn(ic, label, fn, extra = {}) {
+    return el("button", { type: "button", "aria-label": label, title: label, onclick: fn, ...extra }, icon(ic));
+  }
+  function lastInbound(msgs) {
+    const them = (msgs || []).filter((m) => !m.mine);
+    return them[them.length - 1] || (msgs || [])[msgs.length - 1] || {};
+  }
+
+  function msgEl(m, last) {
+    const folded = S.folded.has(m.id) && !last;
+    const to = [...(m.to || []), ...(m.cc || [])].map((p) => (p.address || "").toLowerCase() === me() ? "me" : nameOf(p)).join(", ");
+    const head = el("div", { class: "msg-head", onclick: () => { if (S.folded.has(m.id)) S.folded.delete(m.id); else if (!last) S.folded.add(m.id); drawThread(); } },
+      face(m.from), el("div", { class: "msg-who" }, el("span", { class: "nm" }, m.mine ? "Me" : nameOf(m.from)),
+        folded ? "" : el("span", { class: "ad" }, m.from && m.from.address ? `<${m.from.address}>` : ""),
+        el("div", { class: "to" }, `to ${to || "—"}`)),
+      folded ? el("span", { class: "snip" }, (m.text || "").replace(/\s+/g, " ").slice(0, 140)) : "",
+      el("span", { class: "t", title: new Date(m.date * 1000).toLocaleString() }, W.fullTime(m.date)));
+    const node = el("article", { class: `msg${folded ? " folded" : ""}`, "data-mid": m.id, "aria-label": `Message from ${nameOf(m.from)}` }, head);
+    if (folded) return node;
+    const body = el("div", { class: "msg-body" });
+    if (m.html) body.append(...htmlBody(m));
+    else body.append(...plainBody(m));
+    const atts = (m.attachments || []).filter((a) => !a.inline);
+    if (atts.length) body.append(el("div", { class: "atts" }, atts.map((a) => attEl(m, a))));
+    node.append(body);
+    return node;
+  }
+
+  // plain text: its own words, then what it quotes folded behind "•••"
+  function plainBody(m) {
+    const lines = (m.text || "").replace(/\s+$/, "").split("\n");
+    let cut = lines.findIndex((ln, i) => /^On .{4,200}wrote:\s*$/.test(ln.trim()) && (lines[i + 1] || "").trim().startsWith(">"));
+    if (cut < 0) cut = lines.findIndex((ln, i) => ln.trim().startsWith(">") && lines.slice(i).every((x) => !x.trim() || x.trim().startsWith(">")));
+    if (cut < 0) cut = lines.findIndex((ln) => ln.trim() === "---------- Forwarded message ---------");
+    const own = cut >= 0 ? lines.slice(0, cut) : lines;
+    const out = [el("div", { class: "plain" }, linkify(own.join("\n").replace(/\s+$/, "")))];
+    if (cut >= 0) {
+      const shown = S.shownQuotes.has(m.id);
+      out.push(el("button", { type: "button", class: "fold-btn", "aria-expanded": String(shown), "aria-label": shown ? "Hide quoted text" : "Show quoted text",
+        onclick: () => { if (shown) S.shownQuotes.delete(m.id); else S.shownQuotes.add(m.id); drawThread(); } }, "•••"));
+      if (shown) out.push(el("div", { class: "plain quoted" }, linkify(lines.slice(cut).join("\n"))));
+    }
+    return out;
+  }
+  const URLISH = /(https?:\/\/[^\s<>"')\]]+[^\s<>"')\].,;:!?])|(mailto:[^\s<>"']+)|([\w.+-]+@[\w-]+\.[\w.-]+\w)/g;
+  function linkify(text) {
+    const out = [];
+    let at = 0;
+    for (const m of text.matchAll(URLISH)) {
+      if (m.index > at) out.push(text.slice(at, m.index));
+      const href = m[1] || m[2] || `mailto:${m[3]}`;
+      out.push(el("a", { href, rel: "noopener noreferrer", onclick: (e) => { e.preventDefault(); openUrl(href); } }, m[0]));
+      at = m.index + m[0].length;
+    }
+    if (at < text.length) out.push(text.slice(at));
+    return out;
+  }
+  function openUrl(href) {
+    if (/^mailto:/i.test(href)) {
+      const addr = decodeURIComponent(href.slice(7).split("?")[0]);
+      openCompose({ mode: "new", prefill: { to: [{ name: "", address: addr }] } });
+      return;
+    }
+    if (!/^https?:\/\//i.test(href)) return;
+    galaxia.ui.link(href).catch(() => { window.open(href, "_blank", "noopener,noreferrer"); });
+  }
+
+  // HTML mail, in a sandboxed frame: no scripts (no allow-scripts), a strict CSP, remote pictures only once allowed
+  const FRAME_CSS = `html{background:#fff}body{margin:14px 16px;font:14px/1.5 system-ui,-apple-system,"Segoe UI",sans-serif;color:#1d1d1b;overflow-wrap:anywhere;overflow-x:auto}
+    img{max-width:100%;height:auto}table{max-width:100%}a{color:#0a6bc2}.mx-q{display:none}pre{white-space:pre-wrap}`;
+  function htmlBody(m) {
+    const imgs = m.images_ok || S.shownImages.has(m.id) || S.settings.images === "always";
+    const out = [];
+    if (m.remote_images && !imgs) {
+      out.push(el("div", { class: "imgs-note" }, "Pictures from the web are hidden in this message.",
+        el("button", { type: "button", onclick: () => { S.shownImages.add(m.id); drawThread(); } }, "Show images"),
+        el("button", { type: "button", onclick: async () => { await post("images", { sender: m.from.address, always: true }).catch(() => {}); m.images_ok = true; drawThread(); } },
+          `Always from ${nameOf(m.from)}`)));
+    }
+    const doc = new DOMParser().parseFromString(m.html, "text/html");
+    for (const img of doc.querySelectorAll("img[src^='cid:'], img[src^='CID:']")) {
+      const cid = img.getAttribute("src").slice(4);
+      const a = (m.attachments || []).find((x) => x.cid === cid);
+      if (a) img.setAttribute("src", galaxia.url("attachment", { m: m.id, a: a.id || a.cid }));
+    }
+    let quoted = false;
+    for (const qn of doc.querySelectorAll(".gmail_quote, blockquote[type=cite], #divRplyFwdMsg, .yahoo_quoted")) { qn.classList.add("mx-q"); quoted = true; }
+    const showQ = S.shownQuotes.has(m.id);
+    const csp = `default-src 'none'; img-src data: ${location.origin}${imgs ? " https: http:" : ""}; style-src 'unsafe-inline'; font-src data:; script-src 'none'; form-action 'none'; base-uri 'none'`;
+    const f = el("iframe", { class: "mailframe", sandbox: "allow-same-origin", referrerpolicy: "no-referrer", title: `Message from ${nameOf(m.from)}`, scrolling: "no" });
+    f.srcdoc = `<!doctype html><html><head><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="${csp}"><meta name="referrer" content="no-referrer"><style>${FRAME_CSS}${showQ ? ".mx-q{display:block}" : ""}</style></head><body>${doc.body.innerHTML}</body></html>`;
+    f.addEventListener("load", () => {
+      const d = f.contentDocument;
+      if (!d) return;
+      const size = () => { f.style.height = `${Math.max(60, d.documentElement.scrollHeight)}px`; };
+      size();
+      try { new ResizeObserver(size).observe(d.body); } catch { /* sized once */ }
+      d.addEventListener("click", (e) => {
+        const a = e.target.closest && e.target.closest("a[href]");
+        if (!a) return;
+        e.preventDefault();
+        openUrl(a.getAttribute("href"));
+      });
+      d.addEventListener("keydown", (e) => document.dispatchEvent(new KeyboardEvent("keydown", e)));
+    });
+    out.push(f);
+    if (quoted) out.push(el("button", { type: "button", class: "fold-btn", "aria-expanded": String(showQ), "aria-label": showQ ? "Hide quoted text" : "Show quoted text",
+      onclick: () => { if (showQ) S.shownQuotes.delete(m.id); else S.shownQuotes.add(m.id); drawThread(); } }, "•••"));
+    return out;
+  }
+
+  function attUrl(m, a, dl) { return galaxia.url("attachment", { m: m.id, a: a.id || a.cid, dl: dl ? 1 : null }); }
+  function attEl(m, a) {
+    const img = /^image\/(png|jpe?g|gif|webp)$/.test(a.mime || "");
+    const pdf = a.mime === "application/pdf";
+    const ext = (a.name.split(".").pop() || "file").slice(0, 4).toUpperCase();
+    return el("div", { class: "att" },
+      el("button", { type: "button", class: "pv", "aria-label": `Preview ${a.name}`, onclick: () => viewAtt(m, a) },
+        img ? el("img", { src: attUrl(m, a), alt: "", loading: "lazy" }) : el("span", { class: "ext" }, pdf ? "PDF" : ext)),
+      el("div", { class: "meta" }, el("span", { class: "nm", title: a.name }, a.name), el("span", { class: "sz" }, bytes(a.size || 0)),
+        el("a", { class: "dl", href: attUrl(m, a, true), download: a.name, "aria-label": `Download ${a.name}`, title: "Download" }, icon("down", 14))));
+  }
+  function viewAtt(m, a) {
+    const box = $("viewer");
+    const img = /^image\//.test(a.mime || "");
+    const pdf = a.mime === "application/pdf";
+    const close = () => { box.hidden = true; box.replaceChildren(); };
+    const inner = img ? el("img", { src: attUrl(m, a), alt: a.name }) : pdf ? el("iframe", { src: attUrl(m, a), title: a.name })
+      : el("div", { style: "color:#eee" }, "No preview for this file. Download it to open it.");
+    box.replaceChildren(el("div", { class: "v-bar" }, el("span", { class: "nm" }, a.name),
+      el("a", { class: "icon-btn", href: attUrl(m, a, true), download: a.name, "aria-label": "Download", title: "Download" }, icon("down")),
+      el("button", { type: "button", class: "icon-btn", "aria-label": "Close (Esc)", onclick: close }, icon("x"))), el("div", { class: "v-in", onclick: (e) => { if (e.target === e.currentTarget) close(); } }, inner));
+    box.hidden = false;
+    box.querySelector("button").focus();
+  }
+
+  function agentDraftCard(d) {
+    const sending = d.status === "sending";
+    return el("div", { class: "agent-draft", "aria-label": `Draft by ${d.by_name || "an agent"}` },
+      el("div", { class: "hd" }, el("span", { class: "ic" }, icon("spark", 13)), el("span", {}, d.why === "follow-up" ? "Follow-up drafted by " : "Drafted by ", el("b", {}, d.by_name || "an agent")),
+        el("span", { style: "margin-left:auto" }, sending ? "Sending…" : "Not sent")),
+      el("div", { class: "to" }, `To ${(d.to || []).map(said).join(", ")}`),
+      el("div", { class: "tx" }, d.text),
+      el("div", { class: "acts" },
+        el("button", { type: "button", class: "btn primary", disabled: sending, onclick: () => settleDraft(d, "send") }, icon("send", 13), "Send"),
+        el("button", { type: "button", class: "btn", disabled: sending, onclick: () => openCompose({ mode: d.thread ? "reply" : "new", prefill: d, agentDraft: d.id }) }, "Edit"),
+        el("button", { type: "button", class: "btn quiet", disabled: sending, onclick: () => settleDraft(d, "discard") }, "Discard")));
+  }
+  async function settleDraft(d, action) {
+    try {
+      const got = await post("draft/settle", { id: d.id, action });
+      if (action === "discard") toast("Draft discarded. The agent was told.");
+      S.drafts.set(got.draft.id, got.draft);
+      if (got.draft.status !== "pending" && got.draft.status !== "sending") S.drafts.delete(got.draft.id);
+      refreshThreadDrafts();
+    } catch (e) { toast(why(e)); }
+  }
+  function refreshThreadDrafts() {
+    if (!S.thread) return;
+    S.thread.drafts = [...S.drafts.values()].filter((d) => d.thread === S.thread.thread.id);
+    drawThread();
+  }
+
+  // the sender, beside the thread (Superhuman's contact panel)
+  let sideAsk = 0;
+  async function drawSide() {
+    const box = $("side");
+    if (!S.thread || !S.thread.thread.messages || window.innerWidth <= 1080) { box.hidden = true; return; }
+    const m = lastInbound(S.thread.thread.messages);
+    const p = m.from;
+    if (!p || !p.address) { box.hidden = true; return; }
+    const ask = ++sideAsk;
+    box.hidden = false;
+    box.replaceChildren(el("div", { class: "who-big" }, face(p, "av big"), el("div", { class: "nm" }, nameOf(p)), el("div", { class: "ad" }, p.address)));
+    try {
+      const c = await get(`contact?${q({ address: p.address })}`);
+      if (ask !== sideAsk) return;
+      const recent = (c.recent || []).filter((r) => r.id !== S.open).slice(0, 5);
+      box.replaceChildren(
+        el("div", { class: "who-big" }, face(p, "av big"), el("div", { class: "nm" }, c.name || nameOf(p)), el("div", { class: "ad" }, c.address),
+          el("div", { class: "facts" }, [c.vip ? "VIP" : "", c.wrote ? `You've written ${c.wrote}×` : "", c.seen ? `${c.seen} message${c.seen === 1 ? "" : "s"} from them` : ""].filter(Boolean).join(" · "))),
+        el("h3", {}, "Recent"),
+        recent.length ? el("div", { class: "recent" }, recent.map((r) => el("button", { type: "button", class: "rec", onclick: () => openThread(r.id) },
+          el("span", { class: "s" }, r.subject), el("span", { class: "d" }, W.rowTime(r.last))))) : el("div", { class: "facts" }, "Nothing else with them yet."),
+        el("div", { class: "links" },
+          el("button", { type: "button", onclick: () => startSearch(`from:${c.address} OR to:${c.address}`) }, `Search mail with ${nameOf(p).split(" ")[0]}`),
+          el("button", { type: "button", onclick: () => openCompose({ mode: "new", prefill: { to: [{ name: c.name, address: c.address }] } }) }, "Write to them"),
+          el("button", { type: "button", onclick: () => toggleVip(c.address, !c.vip) }, c.vip ? "Remove from VIPs" : "Mark as VIP")));
+    } catch { /* (the name and address stay) */ }
+  }
+  async function toggleVip(address, on) {
+    const vips = new Set(S.settings.vips || []);
+    if (on) vips.add(address); else vips.delete(address);
+    try { const got = await post("settings", { vips: [...vips] }); S.settings = got.settings; drawSide(); toast(on ? "Added to VIPs: you'll be notified of their mail." : "Removed from VIPs."); } catch (e) { toast(why(e)); }
+  }
+
+  // what is open, said to the backend: told to the attached agents once it stays open 2 s
+  let viewSaid = "";
+  function reportView() {
+    const v = JSON.stringify({ thread: S.open || "", view: S.view });
+    if (v === viewSaid) return;
+    viewSaid = v;
+    post("view", { thread: S.open || "", view: viewName(S.view) }).catch(() => {});
+  }
+
+  // ---------------------------------------------------------------- actions: at once in the list, undone if refused
+  const DID = { done: "Marked done", inbox: "Moved to inbox", trash: "Moved to trash", untrash: "Restored", star: "Starred", unstar: "Unstarred",
+    read: "Marked read", unread: "Marked unread", spam: "Marked as spam", not_spam: "Not spam", snooze: "Snoozed", unsnooze: "Unsnoozed",
+    label: "Labelled", unlabel: "Label removed", move: "Moved" };
+  function why(e) { return (e && e.message) || "Something went wrong."; }
+  function targets() {
+    if (S.open) return [S.open];
+    if (S.picked.size) return [...S.picked];
+    const r = S.rows[S.cur];
+    return r ? [r.id] : [];
+  }
+  async function act(action, ids, opts = {}) {
+    if (!ids.length) return;
+    const before = S.rows.slice(), cur = S.cur, wasOpen = S.open;
+    const gone = removesFrom(action, S.view);
+    const local = { star: { starred: true }, unstar: { starred: false }, read: { unread: false }, unread: { unread: true },
+      done: { inbox: false }, inbox: { inbox: true } }[action];
+    for (const r of S.rows) if (ids.includes(r.id) && local) Object.assign(r, local);
+    if (S.thread && ids.includes(S.thread.thread.id) && local) Object.assign(S.thread.thread, local);
+    if (gone) {
+      const firstAt = S.rows.findIndex((r) => ids.includes(r.id));
+      S.rows = S.rows.filter((r) => !ids.includes(r.id));
+      S.picked.clear();
+      if (firstAt >= 0) S.cur = Math.min(firstAt, Math.max(0, S.rows.length - 1));
+      if (wasOpen && ids.includes(wasOpen)) {
+        const next = S.rows[S.cur];
+        if (next && !opts.stay) openThread(next.id); else closeThread(false);
+      }
+    }
+    drawList(); if (S.open) drawThread();
+    let got;
+    try {
+      got = await post("act", { action, threads: ids, label: opts.label || "", until: opts.until || null });
+    } catch (e) {
+      S.rows = before; S.cur = cur;
+      drawList();
+      toast(`Couldn't do that: ${why(e)}`);
+      return;
+    }
+    if (got.rows) { mergeRows(got.rows.filter((r) => !gone || !ids.includes(r.id) || belongs(r) !== false)); drawList(); if (S.open) drawThread(); }
+    if (opts.quiet) return;
+    const n = ids.length > 1 ? ` ${ids.length} threads` : "";
+    const word = action === "snooze" ? `Snoozed until ${W.ahead(new Date(opts.until * 1000))}` : action === "label" || action === "move" ? `${DID[action]} ${opts.labelName || ""}` : DID[action];
+    pushUndo(`${word}${n}`, async () => {
+      const u = got.undo;
+      if (!u || !u.action) return;
+      await post("act", { action: u.action, threads: u.threads, label: u.label || "", until: u.until || null });
+      await loadList({ cachedOnly: !isSplit(S.view) });
+    });
+  }
+  function pushUndo(text, run) {
+    S.undos.push({ text, run });
+    if (S.undos.length > 20) S.undos.shift();
+    toast(text, { action: "Undo", key: "Z", run: () => undo() });
+  }
+  async function undo() {
+    const u = S.undos.pop();
+    if (!u) { toast("Nothing to undo."); return; }
+    try { await u.run(); toast(`Undone: ${u.text.toLowerCase()}`); } catch (e) { toast(`Couldn't undo: ${why(e)}`); }
+  }
+  function toggleRead(ids) {
+    const rows = S.rows.filter((r) => ids.includes(r.id));
+    const anyUnread = rows.some((r) => r.unread) || (S.thread && ids.includes(S.thread.thread.id) && S.thread.thread.unread);
+    act(anyUnread ? "read" : "unread", ids);
+  }
+  async function undoAgent(n) {
+    try { await post("undo_agent", { n }); toast("Undone."); await loadList({ cachedOnly: true }); } catch (e) { toast(why(e)); }
+  }
+
+  // ---------------------------------------------------------------- toasts (aria-live)
+  function toast(text, opts = {}) {
+    const box = $("toasts");
+    const t = el("div", { class: "toast" }, el("span", { class: "tx" }, text));
+    if (opts.action) t.append(el("button", { type: "button", onclick: () => { t.remove(); opts.run(); } }, opts.action, opts.key ? el("kbd", { style: "margin-left:6px" }, opts.key) : ""));
+    if (opts.id) { const old = box.querySelector(`[data-id="${opts.id}"]`); if (old) old.remove(); t.dataset.id = opts.id; }
+    box.append(t);
+    while (box.children.length > 3) box.firstChild.remove();
+    const ms = opts.ms || (opts.action ? 6500 : 3200);
+    if (ms !== Infinity) setTimeout(() => t.remove(), ms);
+    return t;
+  }
+
+  // ---------------------------------------------------------------- popovers: snooze, labels
+  let popClose = null;
+  function closePop() { if (popClose) { const f = popClose; popClose = null; f(); } }
+  function placePop(box, anchor) {
+    const app = $("app").getBoundingClientRect();
+    const r = anchor && anchor.getBoundingClientRect ? anchor.getBoundingClientRect() : { left: app.width / 2 - 140, bottom: 90, top: 90, right: app.width / 2 + 140 };
+    box.hidden = false;
+    const w = box.offsetWidth, h = box.offsetHeight;
+    let left = Math.min(Math.max(8, r.right - w), app.width - w - 8);
+    let top = r.bottom + 6;
+    if (top + h > app.height - 8) top = Math.max(8, r.top - h - 6);
+    box.style.left = `${left}px`; box.style.top = `${top}px`;
+  }
+  function openPop(build, anchor) {
+    closePop();
+    const box = $("pop");
+    const back = document.activeElement;
+    box.replaceChildren(...build());
+    placePop(box, anchor);
+    const away = (e) => { if (!box.contains(e.target)) closePop(); };
+    setTimeout(() => document.addEventListener("pointerdown", away, true), 0);
+    popClose = () => { box.hidden = true; box.replaceChildren(); document.removeEventListener("pointerdown", away, true); if (back && back.focus) back.focus({ preventScroll: true }); };
+    const input = box.querySelector("input");
+    if (input) input.focus();
+  }
+  function listNav(input, opts, choose) {
+    let i = 0;
+    const mark = () => opts().forEach((o, k) => o.setAttribute("aria-selected", String(k === i)));
+    input.addEventListener("keydown", (e) => {
+      const all = opts();
+      if (e.key === "ArrowDown") { e.preventDefault(); i = Math.min(all.length - 1, i + 1); mark(); all[i] && all[i].scrollIntoView({ block: "nearest" }); }
+      else if (e.key === "ArrowUp") { e.preventDefault(); i = Math.max(0, i - 1); mark(); all[i] && all[i].scrollIntoView({ block: "nearest" }); }
+      else if (e.key === "Enter") { e.preventDefault(); choose(all[i], i); }
+      else if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); closePop(); }
+    });
+    return { reset: () => { i = 0; mark(); } };
+  }
+
+  function snoozePicker(ids, anchor, opts = {}) {
+    const forSending = !!opts.send;
+    openPop(() => {
+      const input = el("input", { type: "text", placeholder: forSending ? "Send at… “tomorrow 9am”, “mon 8:30”" : "Snooze until… “tomorrow 3pm”, “in 2 days”", "aria-label": "When, in words" });
+      const parsed = el("div", { class: "parsed", "aria-live": "polite" });
+      const presets = W.presets(new Date(), forSending);
+      const opt = (p, k) => el("button", { type: "button", class: "opt", "aria-selected": String(k === 0), onclick: () => pickTime(p.at) },
+        el("span", { class: "k" }, String(k + 1)), el("span", { class: "nm" }, p.label), el("span", { class: "w" }, W.ahead(p.at)));
+      const list = el("div", { class: "opts" }, presets.map(opt));
+      const pickTime = (d) => {
+        closePop();
+        const at = Math.floor(d.getTime() / 1000);
+        if (opts.onPick) opts.onPick(at); else act("snooze", ids, { until: at });
+      };
+      const nav = listNav(input, () => [...list.querySelectorAll(".opt")], (o) => {
+        const d = W.parse(input.value);
+        if (input.value.trim() && d) pickTime(d);
+        else if (o) o.click();
+      });
+      input.addEventListener("input", () => {
+        const d = W.parse(input.value);
+        parsed.classList.toggle("bad", !!input.value.trim() && !d);
+        parsed.textContent = !input.value.trim() ? "" : d ? `↵ ${W.ahead(d)}` : "Say a time: “friday 2pm”, “next week”, “dec 12”";
+        nav.reset();
+      });
+      input.addEventListener("keydown", (e) => { if (/^[1-4]$/.test(e.key) && !input.value) { e.preventDefault(); const p = presets[Number(e.key) - 1]; if (p) pickTime(p.at); } });
+      return [el("h3", {}, forSending ? "Send later" : "Snooze until"), input, parsed, list];
+    }, anchor);
+  }
+
+  function labelPicker(ids, mode, anchor) {
+    openPop(() => {
+      const input = el("input", { type: "text", placeholder: mode === "move" ? "Move to…" : "Label as…", "aria-label": mode === "move" ? "Move to" : "Label" });
+      const list = el("div", { class: "opts", role: "listbox" });
+      const rows = S.rows.filter((r) => ids.includes(r.id));
+      const has = (lb) => (S.thread && ids.includes(S.thread.thread.id) ? S.thread.thread.labels : rows.flatMap((r) => r.labels || [])).some((x) => x.id === lb.id);
+      const draw = () => {
+        const f = input.value.trim().toLowerCase();
+        const items = S.labels.filter((lb) => !f || lb.name.toLowerCase().includes(f)).map((lb, k) =>
+          el("button", { type: "button", class: "opt", role: "option", "aria-selected": String(k === 0), onclick: () => choose(lb) },
+            el("span", { class: "sw", style: `width:9px;height:9px;border-radius:3px;background:${lb.color || "var(--muted)"}` }),
+            el("span", { class: "nm" }, lb.name), mode === "label" && has(lb) ? el("span", { class: "on" }, icon("check", 14)) : ""));
+        if (f && !S.labels.some((lb) => lb.name.toLowerCase() === f))
+          items.push(el("button", { type: "button", class: "opt", role: "option", "aria-selected": String(!items.length), onclick: () => choose({ id: "", name: input.value.trim() }) },
+            icon("plus", 14), el("span", { class: "nm" }, `Create “${input.value.trim()}”`)));
+        if (mode === "move" && (!f || "inbox".includes(f)))
+          items.unshift(el("button", { type: "button", class: "opt", role: "option", "aria-selected": "true", onclick: () => { closePop(); act("inbox", ids); } }, icon("inbox", 14), el("span", { class: "nm" }, "Inbox")));
+        list.replaceChildren(...items);
+        nav.reset();
+      };
+      const choose = async (lb) => {
+        closePop();
+        let label = lb;
+        if (!lb.id) {
+          try { label = (await post("label/create", { name: lb.name })).label; S.labels.push(label); drawNav(); } catch (e) { toast(why(e)); return; }
+        }
+        const on = mode === "label" && has(label);
+        act(mode === "move" ? "move" : on ? "unlabel" : "label", ids, { label: label.id, labelName: label.name });
+      };
+      const nav = listNav(input, () => [...list.querySelectorAll(".opt")], (o) => o && o.click());
+      input.addEventListener("input", draw);
+      draw();
+      return [el("h3", {}, mode === "move" ? "Move to" : "Label"), input, list];
+    }, anchor);
+  }
+
+  // ---------------------------------------------------------------- compose
+  // what a message's HTML may keep in the compose box: simple formatting, as nodes (never the HTML itself)
+  const KEEP_TAGS = new Set(["P", "BR", "B", "STRONG", "I", "EM", "U", "A", "UL", "OL", "LI", "DIV", "SPAN", "BLOCKQUOTE"]);
+  function safeNodes(html) {
+    const doc = new DOMParser().parseFromString(html || "", "text/html");
+    const walk = (n) => {
+      if (n.nodeType === 3) return document.createTextNode(n.textContent);
+      if (n.nodeType !== 1) return null;
+      const kids = [...n.childNodes].map(walk).filter(Boolean);
+      if (!KEEP_TAGS.has(n.tagName)) return kids.length ? (() => { const f = document.createDocumentFragment(); f.append(...kids); return f; })() : null;
+      const out = document.createElement(n.tagName.toLowerCase());
+      if (n.tagName === "A") { const h = n.getAttribute("href") || ""; if (/^(https?:|mailto:)/i.test(h)) out.setAttribute("href", h); }
+      out.append(...kids);
+      return out;
+    };
+    return [...doc.body.childNodes].map(walk).filter(Boolean);
+  }
+  function textNodes(text) {
+    return String(text || "").replace(/\s+$/, "").split(/\n{2,}/).map((para) => {
+      const p = document.createElement("p");
+      para.split("\n").forEach((ln, i) => { if (i) p.append(document.createElement("br")); p.append(ln); });
+      return p;
+    });
+  }
+  function personOf(s) {
+    s = String(s || "").trim().replace(/[,;]+$/, "");
+    const m = s.match(/^(.*?)\s*<([^>]+)>$/);
+    return m ? { name: m[1].replace(/^"|"$/g, "").trim(), address: m[2].trim().toLowerCase() } : { name: "", address: s.toLowerCase() };
+  }
+  const VALID = /^[^@\s<>]+@[^@\s<>]+\.[^@\s<>]+$/;
+
+  function replyDefaults(mode) {
+    const t = S.thread && S.thread.thread;
+    if (!t || !t.messages) return {};
+    const msgs = t.messages, last = msgs[msgs.length - 1], li = lastInbound(msgs);
+    const mine = (p) => (p.address || "").toLowerCase() === me();
+    const out = { thread: t.id, in_reply_to: last.message_id || "", subject: t.subject };
+    if (mode === "forward") {
+      const sub = /^fwd?:/i.test(t.subject) ? t.subject : `Fwd: ${t.subject}`;
+      const fw = `\n\n---------- Forwarded message ---------\nFrom: ${said(last.from)}\nDate: ${new Date(last.date * 1000).toLocaleString()}\nSubject: ${last.subject || t.subject}\nTo: ${(last.to || []).map(said).join(", ")}\n\n${last.text || ""}`;
+      return { ...out, in_reply_to: "", subject: sub, text: fw, forward_of: last.id, to: [], forwardFiles: (last.attachments || []).filter((a) => !a.inline) };
+    }
+    out.subject = /^re:/i.test(t.subject) ? t.subject : `Re: ${t.subject}`;
+    out.to = li && !li.mine ? [li.from] : (last.to || []);
+    if (mode === "reply_all") {
+      const seen = new Set(out.to.map((p) => p.address));
+      out.cc = [...(li.to || []), ...(li.cc || [])].filter((p) => !mine(p) && !seen.has(p.address) && seen.add(p.address));
+    }
+    return out;
+  }
+
+  function openCompose(opts) {
+    if (S.compose) closeCompose(true);
+    const mode = opts.mode || "new";
+    const inline = mode !== "new" && !!S.open && !!(S.thread && S.thread.thread.messages);
+    const base = mode === "new" ? {} : replyDefaults(mode);
+    const pre = opts.prefill || {};
+    const C = {
+      mode, inline, to: (pre.to || base.to || []).map((p) => (typeof p === "string" ? personOf(p) : p)),
+      cc: pre.cc || base.cc || [], bcc: pre.bcc || [], subject: pre.subject || base.subject || "",
+      thread: pre.thread || base.thread || "", in_reply_to: pre.in_reply_to || base.in_reply_to || "", references: pre.references || "",
+      forward_of: pre.forward_of || base.forward_of || "", forwardFiles: base.forwardFiles || [],
+      draft_id: opts.draftId || pre.draft_id || "", agent_draft: opts.agentDraft || "", attachments: [], remind: 0, sendAt: null,
+      ai: { open: false, waiting: null, since: 0 }, dirty: false, saveTimer: null, saved: "",
+    };
+    C.showCc = C.cc.length > 0 || C.bcc.length > 0;
+    S.compose = C;
+    const editor = el("div", { class: "editor", contenteditable: "true", role: "textbox", "aria-multiline": "true", "aria-label": "Message",
+      "data-placeholder": mode === "new" ? "Write your message…  (⌘J: write with AI)" : "Write your reply…  (⌘J: write with AI)" });
+    const startText = opts.text !== undefined ? opts.text : pre.text !== undefined && !pre.html ? pre.text : base.text;
+    if (pre.html && opts.text === undefined) editor.append(...safeNodes(pre.html));
+    else if (startText) editor.append(...textNodes(startText));
+    if (base.text && mode === "forward" && opts.text !== undefined) editor.append(...textNodes(base.text));
+    C.editor = editor;
+    editor.addEventListener("input", () => changed());
+    editor.addEventListener("keydown", composeKeys);
+    editor.addEventListener("paste", (e) => {        // pasted as text, so a page's styles and scripts never come in
+      e.preventDefault();
+      const t = (e.clipboardData && e.clipboardData.getData("text/plain")) || "";
+      document.execCommand("insertText", false, t);
+    });
+    C.node = inline ? el("section", { class: "compose inline", "aria-label": "Reply" }) : $("compose");
+    drawCompose();
+    if (inline) { $("compose").hidden = true; drawThread(); }
+    else C.node.hidden = false;
+    if (!opts.quietOpen) setTimeout(() => {
+      if (mode === "new" && !C.to.length) C.node.querySelector(".c-field input").focus();
+      else { editor.focus(); placeCaret(editor, mode === "forward" || mode === "new" ? "start" : "end"); }
+      if (inline) C.node.scrollIntoView({ block: "nearest", behavior: "smooth" });
+    }, 0);
+  }
+  function placeCaret(node, where) {
+    const r = document.createRange();
+    r.selectNodeContents(node);
+    r.collapse(where === "start");
+    const s = window.getSelection(); s.removeAllRanges(); s.addRange(r);
+  }
+  function changed() {
+    const C = S.compose;
+    if (!C) return;
+    C.dirty = true;
+    clearTimeout(C.saveTimer);
+    C.saveTimer = setTimeout(() => saveDraft(), 2500);
+  }
+  async function saveDraft() {
+    const C = S.compose;
+    if (!C || !C.dirty) return;
+    C.dirty = false;
+    const compose = gather(false);
+    try {
+      if (C.agent_draft) await post("draft/settle", { id: C.agent_draft, action: "edit", compose });
+      else { const got = await post("draft/save", { compose, draft_id: C.draft_id }); C.draft_id = got.draft_id; if (!C.thread && got.thread) C.thread = got.thread; }
+      C.saved = "Saved to Drafts";
+    } catch { C.saved = "Not saved"; }
+    const s = C.node && C.node.querySelector(".saved");
+    if (s) s.textContent = C.saved;
+  }
+
+  function peopleField(C, key, label) {
+    const box = el("div", { class: "ppl" });
+    const input = el("input", { type: "text", "aria-label": label, autocomplete: "off", spellcheck: "false" });
+    let sug = null, items = [], at = 0, timer = null;
+    const draw = () => {
+      const chips = C[key].map((p, i) => el("span", { class: `pchip${VALID.test(p.address) ? "" : " bad"}`, title: said(p) }, p.name || p.address,
+        el("button", { type: "button", class: "x", "aria-label": `Remove ${p.name || p.address}`, onclick: () => { C[key].splice(i, 1); changed(); draw(); input.focus(); } }, icon("x", 10))));
+      box.replaceChildren(...chips, input);
+      if (sug) box.append(sug);
+    };
+    const commit = (p) => {
+      if (!p || !p.address) return;
+      if (!C[key].some((x) => x.address === p.address)) C[key].push(p);
+      input.value = ""; closeSug(); changed(); draw(); input.focus();
+    };
+    const closeSug = () => { if (sug) sug.remove(); sug = null; items = []; };
+    const showSug = async () => {
+      const v = input.value.trim();
+      if (!v) { closeSug(); return; }
+      let got = [];
+      try { got = (await get(`contacts?${q({ q: v })}`)).contacts || []; } catch { /* none */ }
+      if (input.value.trim() !== v) return;
+      items = got.filter((c) => !C[key].some((x) => x.address === c.address)).slice(0, 6);
+      at = 0;
+      if (!items.length) { closeSug(); return; }
+      sug = el("div", { class: "suggest", role: "listbox" }, items.map((c, k) => el("button", { type: "button", role: "option", "aria-selected": String(k === at),
+        onmousedown: (e) => { e.preventDefault(); commit({ name: c.name, address: c.address }); } }, el("span", {}, c.name || c.address), c.name ? el("span", { class: "a" }, c.address) : "")));
+      draw();
+      input.focus();
+    };
+    input.addEventListener("input", () => { clearTimeout(timer); timer = setTimeout(showSug, 120); });
+    input.addEventListener("keydown", (e) => {
+      if (sug && (e.key === "ArrowDown" || e.key === "ArrowUp")) {
+        e.preventDefault();
+        at = (at + (e.key === "ArrowDown" ? 1 : -1) + items.length) % items.length;
+        [...sug.children].forEach((b, k) => b.setAttribute("aria-selected", String(k === at)));
+      } else if ((e.key === "Enter" || e.key === "Tab" || e.key === ",") && (input.value.trim() || sug)) {
+        if (e.key === "Tab" && !input.value.trim()) return;
+        e.preventDefault();
+        if (sug && items[at]) commit({ name: items[at].name, address: items[at].address });
+        else commit(personOf(input.value));
+      } else if (e.key === "Backspace" && !input.value && C[key].length) {
+        C[key].pop(); changed(); draw();
+      } else if (e.key === "Escape" && sug) { e.preventDefault(); e.stopPropagation(); closeSug(); draw(); }
+    });
+    input.addEventListener("blur", () => setTimeout(() => { if (input.value.trim() && document.activeElement !== input) commit(personOf(input.value)); closeSug(); }, 120));
+    input.addEventListener("paste", (e) => {
+      const t = e.clipboardData && e.clipboardData.getData("text/plain");
+      if (t && /[,;\n]/.test(t)) { e.preventDefault(); t.split(/[,;\n]+/).map(personOf).filter((p) => p.address).forEach((p) => { if (!C[key].some((x) => x.address === p.address)) C[key].push(p); }); changed(); draw(); }
+    });
+    draw();
+    return box;
+  }
+
+  function drawCompose() {
+    const C = S.compose;
+    if (!C) return;
+    const n = C.node;
+    const title = { new: "New message", reply: "Reply", reply_all: "Reply all", forward: "Forward" }[C.mode];
+    const head = el("div", { class: "c-head" }, el("span", {}, C.agent_draft ? `${title} · draft by an agent` : title), el("span", { class: "grow" }),
+      C.inline ? "" : iconBtn("x", "Close (Esc)", () => closeCompose(true)));
+    const fields = [el("div", { class: "c-field" }, el("label", {}, "To"), peopleField(C, "to", "To"),
+      C.showCc ? "" : el("button", { type: "button", class: "tog", onclick: () => { C.showCc = true; drawCompose(); } }, "Cc Bcc"))];
+    if (C.showCc) fields.push(el("div", { class: "c-field" }, el("label", {}, "Cc"), peopleField(C, "cc", "Cc")),
+      el("div", { class: "c-field" }, el("label", {}, "Bcc"), peopleField(C, "bcc", "Bcc")));
+    if (C.mode === "new" || C.mode === "forward") {
+      const subj = el("input", { type: "text", value: C.subject, "aria-label": "Subject", placeholder: "Subject" });
+      subj.addEventListener("input", () => { C.subject = subj.value; changed(); });
+      fields.push(el("div", { class: "c-field" }, el("label", {}, "Subject"), subj));
+    }
+    const tool = (ic, label, cmd) => el("button", { type: "button", "aria-label": label, title: label, onmousedown: (e) => e.preventDefault(), onclick: cmd }, icon(ic, 15));
+    const toolbar = el("div", { class: "toolbar", role: "toolbar", "aria-label": "Formatting" },
+      tool("bold", `Bold (${MOD}B)`, () => format("bold")), tool("italic", `Italic (${MOD}I)`, () => format("italic")),
+      tool("link", "Link", (e) => linkPop(e.currentTarget)), tool("ul", "Bulleted list", () => format("insertUnorderedList")),
+      tool("ol", "Numbered list", () => format("insertOrderedList")));
+    const parts = [head, ...fields, toolbar];
+    if (C.ai.waiting) parts.push(el("div", { class: "ai-working", role: "status" }, icon("spark", 14), el("span", {}, "Writing in your voice…"), el("span", { class: "shimmer" }),
+      el("button", { type: "button", class: "btn quiet", onclick: () => { C.ai.waiting = null; C.editor.classList.remove("thinking"); drawCompose(); } }, "Cancel")));
+    C.editor.classList.toggle("thinking", !!C.ai.waiting);
+    parts.push(C.editor);
+    const sig = (S.settings.signature || "").trim();
+    if (sig) parts.push(el("div", { class: "sig", "aria-label": "Signature" }, sig));
+    const files = [...C.forwardFiles.map((a) => ({ ...a, fw: true })), ...C.attachments];
+    if (files.length) parts.push(el("div", { class: "c-atts" }, files.map((a, i) => el("span", { class: "pchip" }, icon("clip", 11), ` ${a.name}`,
+      a.fw ? "" : el("button", { type: "button", class: "x", "aria-label": `Remove ${a.name}`, onclick: () => { C.attachments.splice(i - C.forwardFiles.length, 1); drawCompose(); } }, icon("x", 10))))));
+    if (C.ai.open) parts.push(aiRow(C));
+    const fileIn = el("input", { type: "file", multiple: true, hidden: true, onchange: (e) => upload([...e.target.files]) });
+    const sendLabel = C.sendAt ? `Send ${W.short(new Date(C.sendAt * 1000))}` : "Send";
+    parts.push(el("div", { class: "c-foot" },
+      el("button", { type: "button", class: "btn primary", onclick: () => sendCompose() }, icon("send", 13), sendLabel, el("kbd", {}, `${mac ? "⌘" : "Ctrl"}↵`)),
+      iconBtn("clock", C.sendAt ? "Change when it sends" : "Send later", (e) => snoozePicker([], e.currentTarget, { send: true, onPick: (at) => { C.sendAt = at; drawCompose(); } }), { class: `icon-btn${C.sendAt ? " on" : ""}` }),
+      iconBtn("bell", C.remind ? `Remind me if no reply in ${C.remind} day${C.remind === 1 ? "" : "s"}` : "Remind me if no reply", (e) => remindPop(e.currentTarget), { class: `icon-btn${C.remind ? " on" : ""}` }),
+      iconBtn("clip", "Attach files", () => fileIn.click()), fileIn,
+      (S.settings.ai || {}).write ? iconBtn("spark", `Write with AI (${MOD}J)`, () => toggleAi(), { class: "icon-btn ai", "aria-pressed": String(C.ai.open) }) : "",
+      el("span", { class: "grow" }),
+      C.sendAt ? el("span", { class: "c-note" }, `Sends ${W.ahead(new Date(C.sendAt * 1000))}`, el("button", { type: "button", "aria-label": "Send now instead", onclick: () => { C.sendAt = null; drawCompose(); } }, icon("x", 11))) : "",
+      C.remind ? el("span", { class: "c-note" }, icon("bell", 12), `${C.remind}d`) : "",
+      el("span", { class: "saved", "aria-live": "polite" }, C.saved),
+      iconBtn("trash", "Discard draft", () => discardCompose())));
+    n.replaceChildren(...parts);
+  }
+  function format(cmd) { S.compose.editor.focus(); document.execCommand(cmd, false, null); changed(); }
+  function linkPop(anchor) {
+    const sel = window.getSelection();
+    const range = sel.rangeCount ? sel.getRangeAt(0).cloneRange() : null;
+    openPop(() => {
+      const input = el("input", { type: "url", placeholder: "https://…", "aria-label": "Link address" });
+      input.addEventListener("keydown", (e) => {
+        if (e.key === "Enter") {
+          e.preventDefault();
+          const url = input.value.trim();
+          closePop();
+          if (!/^(https?:\/\/|mailto:)/i.test(url)) { toast("A link starts with https:// or mailto:"); return; }
+          S.compose.editor.focus();
+          if (range) { const s = window.getSelection(); s.removeAllRanges(); s.addRange(range); }
+          if (range && !range.collapsed) document.execCommand("createLink", false, url);
+          else document.execCommand("insertHTML", false, `<a href="${url.replace(/"/g, "%22").replace(/</g, "%3C")}">${url.replace(/&/g, "&amp;").replace(/</g, "&lt;")}</a>`);
+          changed();
+        } else if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); closePop(); }
+      });
+      return [el("h3", {}, "Link"), input];
+    }, anchor);
+  }
+  function remindPop(anchor) {
+    const C = S.compose;
+    openPop(() => {
+      const opts = [[1, "1 day"], [2, "2 days"], [3, "3 days"], [7, "1 week"], [0, "Don't remind me"]];
+      const input = el("input", { type: "text", placeholder: "Remind me if no reply in…", "aria-label": "Remind me if no reply in" });
+      const list = el("div", { class: "opts" }, opts.map(([d, label], k) => el("button", { type: "button", class: "opt", "aria-selected": String(k === 0), onclick: () => { closePop(); C.remind = d; drawCompose(); } },
+        el("span", { class: "nm" }, label), C.remind === d && d ? el("span", { class: "on" }, icon("check", 14)) : "")));
+      listNav(input, () => [...list.querySelectorAll(".opt")], (o) => o && o.click());
+      return [el("h3", {}, "Remind me if no reply"), input, list];
+    }, anchor);
+  }
+  async function upload(files) {
+    const C = S.compose;
+    for (const f of files) {
+      try {
+        const got = await galaxia.request(`upload?${q({ name: f.name, type: f.type })}`, f);
+        C.attachments.push(got);
+      } catch (e) { toast(`Couldn't attach ${f.name}: ${why(e)}`); }
+    }
+    drawCompose();
+  }
+
+  function aiRow(C) {
+    const input = el("input", { type: "text", placeholder: C.editor.textContent.trim() ? "Tell AI how to change it, or what to write…" : "Tell AI what to say: “yes to Tuesday, ask for the agenda”", "aria-label": "What to write" });
+    input.addEventListener("keydown", (e) => {
+      if (e.key === "Enter" && input.value.trim()) { e.preventDefault(); askWrite(input.value.trim(), ""); }
+      else if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); toggleAi(false); }
+    });
+    setTimeout(() => input.focus(), 0);
+    const has = C.editor.textContent.trim().length > 0;
+    return el("div", { class: "ai-row" }, el("span", { class: "ic" }, icon("spark", 15)), input,
+      has ? el("span", { class: "changes" }, [["shorter", "Shorter"], ["friendlier", "Friendlier"], ["formal", "More formal"], ["grammar", "Fix grammar"]].map(([k, label]) =>
+        el("button", { type: "button", onclick: () => askWrite("", k) }, label))) : "");
+  }
+  function toggleAi(open = !S.compose.ai.open) {
+    if (!(S.settings.ai || {}).write) { toast("Write with AI is off in settings."); return; }
+    S.compose.ai.open = open; drawCompose();
+    if (!open) S.compose.editor.focus();
+  }
+  async function askWrite(instruction, change) {
+    const C = S.compose;
+    try {
+      const got = await post("ai/write", { compose: gather(false), instruction, change });
+      C.ai.waiting = got.request; C.ai.since = Date.now(); C.ai.open = false;
+      drawCompose();
+    } catch (e) { toast(why(e)); }
+  }
+  function written(x) {
+    const C = S.compose;
+    if (!C || C.ai.waiting !== x.request) return;
+    C.ai.waiting = null;
+    C.editor.replaceChildren(...textNodes(x.text));
+    if (x.subject && !C.subject && (C.mode === "new" || C.mode === "forward")) C.subject = x.subject;
+    C.ai.open = true;
+    changed(); drawCompose();
+    C.editor.focus(); placeCaret(C.editor, "end");
+  }
+
+  // what the compose box holds, as the backend takes it
+  function gather(withSig = true) {
+    const C = S.compose;
+    let html = C.editor.innerHTML, text = C.editor.innerText.replace(/\n{3,}/g, "\n\n").trim();
+    const sig = (S.settings.signature || "").trim();
+    if (withSig && sig) {
+      text += `\n\n${sig}`;
+      const d = document.createElement("div"); d.textContent = sig;
+      html += `<br><div style="color:#555;white-space:pre-wrap">${d.innerHTML}</div>`;
+    }
+    return { to: C.to, cc: C.cc, bcc: C.bcc, subject: C.subject, text, html, thread: C.thread, in_reply_to: C.in_reply_to,
+      references: C.references, draft_id: C.draft_id, forward_of: C.forward_of, attachments: C.attachments };
+  }
+  function composeKeys(e) {
+    const mod = e.metaKey || e.ctrlKey;
+    if (mod && e.key === "Enter") { e.preventDefault(); sendCompose(); }
+    else if (mod && (e.key === "j" || e.key === "J")) { e.preventDefault(); toggleAi(); }
+    else if (mod && !e.shiftKey && (e.key === "b" || e.key === "i" || e.key === "u")) { e.preventDefault(); format({ b: "bold", i: "italic", u: "underline" }[e.key]); }
+    else if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); closeCompose(true); }
+  }
+
+  async function sendCompose() {
+    const C = S.compose;
+    if (!C) return;
+    const compose = gather(true);
+    if (!compose.to.length && !compose.cc.length && !compose.bcc.length) { toast("Add someone to send it to."); return; }
+    const bad = [...compose.to, ...compose.cc, ...compose.bcc].filter((p) => !VALID.test(p.address));
+    if (bad.length) { toast(`Not an email address: ${bad.map((p) => p.address).join(", ")}`); return; }
+    if (C.ai.waiting) C.ai.waiting = null;
+    clearTimeout(C.saveTimer);
+    const at = C.sendAt, agent = C.agent_draft;
+    let held;
+    try {
+      if (agent) held = (await post("draft/settle", { id: agent, action: "send", compose })).draft.held;
+      else held = (await post("send", { compose, at, remind_days: C.remind || null })).held;
+    } catch (e) { toast(`Not sent: ${why(e)}`); return; }
+    closeCompose(false);
+    if (!held) { toast("Sent."); return; }
+    S.held = S.held.filter((h) => h.id !== held.id).concat([held]);
+    const run = async () => {
+      try {
+        const got = await post("unsend", { id: held.id });
+        openCompose({ mode: got.compose.thread && S.open === got.compose.thread ? "reply" : "new", prefill: got.compose, agentDraft: got.agent_draft, draftId: got.compose.draft_id });
+      } catch (err) { toast(why(err)); }
+    };
+    if (at) { S.undos.push({ text: "Scheduled", run }); toast(`Scheduled for ${W.ahead(new Date(at * 1000))}`, { action: "Undo", key: "Z", run: () => { S.undos.pop(); run(); } }); drawNav(); return; }
+    S.undos.push({ text: "Sending", run });
+    let left = Math.max(0, Math.round(held.at - Date.now() / 1000));
+    const t = toast(`Sending in ${left}s…`, { id: `send-${held.id}`, action: "Undo", key: "Z", ms: Infinity, run: () => { S.undos.pop(); run(); } });
+    const tick = setInterval(() => {
+      left -= 1;
+      const tx = t.querySelector(".tx");
+      if (!t.isConnected || left < 0) { clearInterval(tick); return; }
+      if (tx) tx.textContent = left > 0 ? `Sending in ${left}s…` : "Sending…";
+    }, 1000);
+  }
+  function sentToast(h) {
+    const t = document.querySelector(`[data-id="send-${h.id}"]`);
+    if (t) t.remove();
+    S.undos = S.undos.filter((u) => u.text !== "Sending");
+    toast(h.state === "failed" ? `Not sent: ${h.error}` : "Sent", { id: `sent-${h.id}` });
+  }
+  function closeCompose(save) {
+    const C = S.compose;
+    if (!C) return;
+    clearTimeout(C.saveTimer);
+    if (save && C.dirty) saveDraft();
+    S.compose = null;
+    closePop();
+    if (C.inline) drawThread();
+    else { $("compose").hidden = true; $("compose").replaceChildren(); }
+    if (S.open) $("thread").focus({ preventScroll: true }); else $("main").focus({ preventScroll: true });
+  }
+  async function discardCompose() {
+    const C = S.compose;
+    if (!C) return;
+    const { agent_draft: agent, draft_id: did } = C;
+    S.compose.dirty = false;
+    closeCompose(false);
+    try {
+      if (agent) { await post("draft/settle", { id: agent, action: "discard" }); toast("Draft discarded. The agent was told."); }
+      else if (did) { await post("draft/delete", { draft_id: did }); toast("Draft discarded."); }
+    } catch (e) { toast(why(e)); }
+  }
+
+  // ---------------------------------------------------------------- search
+  function startSearch(query = "") {
+    closeThread(false);
+    S.screen = null; $("screen").hidden = true;
+    const bar = $("searchbar");
+    const input = el("input", { type: "search", value: query, placeholder: "Search mail: from:maya budget, has:attachment, newer_than:7d", "aria-label": "Search mail", autocomplete: "off" });
+    const recent = el("div", { class: "recent-q" });
+    const drawRecent = () => recent.replaceChildren(...(S.searches || []).slice(0, 6).map((sq) => el("button", { type: "button", onclick: () => { input.value = sq; run(); } }, sq)));
+    const run = () => {
+      const v = input.value.trim();
+      if (!v) return;
+      S.search = v;
+      S.searches = [v, ...(S.searches || []).filter((x) => x !== v)].slice(0, 8);
+      go(`search:${v}`);
+      input.blur();
+    };
+    input.addEventListener("keydown", (e) => {
+      if (e.key === "Enter") { e.preventDefault(); run(); }
+      else if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); bar.hidden = true; if (S.view.startsWith("search:")) go(keep.get("view", "split:important")); else $("main").focus(); }
+      else if (e.key === "ArrowDown") { e.preventDefault(); input.blur(); $("main").focus(); }
+    });
+    bar.replaceChildren(icon("search", 16), input, el("span", { class: "hint" }, "Enter to search · Esc to close"));
+    bar.hidden = false;
+    if (!query) { drawRecent(); bar.after(recent); recent.dataset.recent = "1"; }
+    document.querySelectorAll("[data-recent]").forEach((n) => { if (n !== recent) n.remove(); });
+    if (query) { input.value = query; run(); } else input.focus();
+    input.addEventListener("input", () => { if (!input.value) drawRecent(); else recent.replaceChildren(); });
+  }
+
+  // ---------------------------------------------------------------- the command palette (⌘K)
+  function commands() {
+    const t = () => targets();
+    const open = !!S.open;
+    const cmds = [
+      { name: "Compose", key: "C", run: () => openCompose({ mode: "new" }) },
+      { name: "Search", key: "/", run: () => startSearch() },
+      { name: "Ask AI about your mail", key: "?", run: () => openAsk(), ai: true },
+      { name: "Mark done", key: "E", run: () => act("done", t()), when: () => t().length },
+      { name: "Move to inbox (not done)", key: "Shift E", run: () => act("inbox", t()), when: () => t().length },
+      { name: "Snooze", key: "H", run: () => snoozePicker(t(), null), when: () => t().length },
+      { name: "Star / unstar", key: "S", run: () => toggleStar(), when: () => t().length },
+      { name: "Mark read / unread", key: "U", run: () => toggleRead(t()), when: () => t().length },
+      { name: "Label", key: "L", run: () => labelPicker(t(), "label", null), when: () => t().length },
+      { name: "Move to label", key: "V", run: () => labelPicker(t(), "move", null), when: () => t().length },
+      { name: "Trash", key: "#", run: () => act("trash", t()), when: () => t().length },
+      { name: "Mark as spam", key: "!", run: () => act("spam", t()), when: () => t().length },
+      { name: "Reply", key: "R", run: () => openCompose({ mode: "reply" }), when: () => open },
+      { name: "Reply all", key: "A", run: () => openCompose({ mode: "reply_all" }), when: () => open },
+      { name: "Forward", key: "F", run: () => openCompose({ mode: "forward" }), when: () => open },
+      { name: "Undo", key: "Z", run: () => undo() },
+      { name: "Select thread", key: "X", run: () => { const r = S.rows[S.cur]; if (r) pick(r.id, S.cur, false); }, when: () => !open },
+      { name: "Next split", key: "Tab", run: () => nextSplit(1) },
+      { name: "Previous split", key: "Shift Tab", run: () => nextSplit(-1) },
+      { name: "Show or hide folders", key: "", run: () => toggleNav() },
+      { name: "Settings", key: "", run: () => showSettings() },
+      { name: "Sync now", key: "", run: () => { post("sync").catch(() => {}); toast("Syncing…"); } },
+    ];
+    for (const [v, [name]] of Object.entries(VIEWS)) cmds.push({ name: `Go to ${name}`, key: { inbox: "G I", starred: "G S", sent: "G T", drafts: "G D", done: "G E", snoozed: "G H", spam: "G !" }[v] || "", run: () => go(v) });
+    for (const s of S.splits) cmds.push({ name: `Go to ${s.name}`, key: "", run: () => go(`split:${s.id}`) });
+    for (const lb of S.labels) cmds.push({ name: `Go to label ${lb.name}`, key: "", run: () => go(`label:${lb.id}`) });
+    return cmds.filter((c) => !c.when || c.when());
+  }
+  function fuzzy(name, f) {
+    name = name.toLowerCase();
+    if (!f) return 1;
+    if (name.includes(f)) return 3 - name.indexOf(f) / 100;
+    let i = 0;
+    for (const ch of name) if (ch === f[i]) i++;
+    return i === f.length ? 1 : 0;
+  }
+  function openPalette() {
+    closePop();
+    const box = $("palette");
+    const back = document.activeElement;
+    const input = el("input", { type: "text", placeholder: "Type a command, or ask AI a question…", "aria-label": "Command" });
+    const list = el("div", { class: "cmds", role: "listbox" });
+    let at = 0, shown = [];
+    const close = () => { box.hidden = true; box.replaceChildren(); if (back && back.focus) back.focus({ preventScroll: true }); };
+    const draw = () => {
+      const f = input.value.trim().toLowerCase();
+      shown = commands().map((c) => [fuzzy(c.name, f), c]).filter(([sc]) => sc > 0).sort((a, b) => b[0] - a[0]).map(([, c]) => c);
+      if (f && (S.settings.ai || {}).ask) shown.push({ name: `Ask AI: “${input.value.trim()}”`, key: "↵", ask: true, run: () => openAsk(input.value.trim()) });
+      at = Math.min(at, Math.max(0, shown.length - 1));
+      list.replaceChildren(...shown.map((c, k) => el("button", { type: "button", role: "option", class: `cmd${c.ask || c.ai ? " ask" : ""}`, "aria-selected": String(k === at),
+        onclick: () => { close(); c.run(); } }, el("span", { class: "ic" }, icon(c.ask || c.ai ? "spark" : "chevron", 14)), el("span", { class: "nm" }, c.name),
+        c.key ? el("kbd", {}, c.key) : "")));
+    };
+    input.addEventListener("input", () => { at = 0; draw(); });
+    input.addEventListener("keydown", (e) => {
+      if (e.key === "ArrowDown") { e.preventDefault(); at = Math.min(shown.length - 1, at + 1); draw(); list.children[at] && list.children[at].scrollIntoView({ block: "nearest" }); }
+      else if (e.key === "ArrowUp") { e.preventDefault(); at = Math.max(0, at - 1); draw(); list.children[at] && list.children[at].scrollIntoView({ block: "nearest" }); }
+      else if (e.key === "Enter") { e.preventDefault(); const c = shown[at]; close(); if (c) c.run(); }
+      else if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); close(); }
+      else if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") { e.preventDefault(); close(); }
+    });
+    box.replaceChildren(el("div", { class: "pal" }, input, list));
+    box.onclick = (e) => { if (e.target === box) close(); };
+    box.hidden = false;
+    draw();
+    input.focus();
+  }
+
+  // ---------------------------------------------------------------- Ask AI
+  function openAsk(question) {
+    if (!(S.settings.ai || {}).ask) { toast("Ask AI is off in settings."); return; }
+    const pane = $("askpane");
+    pane.hidden = false;
+    $("ask-btn").setAttribute("aria-pressed", "true");
+    drawAsk();
+    if (question) ask(question);
+    else pane.querySelector("input").focus();
+  }
+  function closeAsk() { $("askpane").hidden = true; $("ask-btn").setAttribute("aria-pressed", "false"); $("main").focus({ preventScroll: true }); }
+  async function ask(question) {
+    const item = { question, request: null, answer: null, rows: [], error: "" };
+    S.asks.push(item);
+    drawAsk();
+    try { item.request = (await post("ai/ask", { question })).request; } catch (e) { item.error = why(e); }
+    drawAsk();
+  }
+  function drawAsk() {
+    const pane = $("askpane");
+    if (pane.hidden) return;
+    const input = el("input", { type: "text", placeholder: "Ask about your mail…", "aria-label": "Ask AI about your mail" });
+    input.addEventListener("keydown", (e) => {
+      if (e.key === "Enter" && input.value.trim()) { e.preventDefault(); ask(input.value.trim()); }
+      else if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); closeAsk(); }
+    });
+    const log = el("div", { class: "ask-log", "aria-live": "polite" });
+    if (!S.asks.length) log.append(el("div", { class: "ask-try" }, "Try:", ...["When is my flight to Denver?", "What did Maya say about the budget?", "Which threads need a reply from me?"].map((x) =>
+      el("button", { type: "button", onclick: () => ask(x) }, x))));
+    for (const a of S.asks) {
+      log.append(el("div", { class: "ask-q" }, a.question));
+      const ans = el("div", { class: "ask-a" });
+      if (a.error) ans.append(el("div", { class: "err" }, a.error));
+      else if (!a.answer) ans.append(el("span", { class: "shimmer", style: "width:80%", "aria-label": "AI is looking" }), el("span", { class: "shimmer", style: "width:55%" }));
+      else {
+        ans.append(el("div", { class: "tx" }, a.answer));
+        if (a.rows.length) ans.append(el("div", { class: "src" }, a.rows.map((r) => el("button", { type: "button", onclick: () => openThread(r.id) },
+          `${r.subject} · ${(r.who || []).join(", ")}`))));
+      }
+      log.append(ans);
+    }
+    pane.replaceChildren(el("div", { class: "ask-head" }, el("span", { class: "ic" }, icon("spark", 15)), "Ask AI", el("span", { class: "grow" }),
+      iconBtn("x", "Close (Esc)", () => closeAsk())), log, el("div", { class: "ask-in" }, input));
+    log.scrollTop = log.scrollHeight;
+    input.focus();
+  }
+
+  // ---------------------------------------------------------------- screens: Google sign-in, settings
+  function showScreen(build) {
+    closeThread(false);
+    S.screen = build;
+    $("list").hidden = true; $("searchbar").hidden = true;
+    const box = $("screen");
+    box.hidden = false;
+    box.replaceChildren(build());
+    drawBar(); drawNav();
+  }
+  function hideScreen() { S.screen = null; $("screen").hidden = true; $("list").hidden = false; drawBar(); drawNav(); drawList(); }
+
+  const CONSOLE = "https://console.cloud.google.com";
+  function setupScreen() {
+    const st = (S.setup && S.setup.status) || "off";
+    const expired = st === "expired" && S.setup.client;
+    const area = el("textarea", { placeholder: "Paste the client JSON here, or drop the file you downloaded", "aria-label": "OAuth client JSON", spellcheck: "false" });
+    const err = el("div", { class: "err", role: "alert" }, S.setup && S.setup.error && st !== "connecting" ? S.setup.error : "");
+    const drop = el("div", { class: "drop" }, area);
+    drop.addEventListener("dragover", (e) => { e.preventDefault(); drop.classList.add("over"); });
+    drop.addEventListener("dragleave", () => drop.classList.remove("over"));
+    drop.addEventListener("drop", async (e) => { e.preventDefault(); drop.classList.remove("over"); const f = e.dataTransfer.files[0]; if (f) area.value = await f.text(); });
+    const signing = S.setup && S.setup.signing_in;
+    const btn = el("button", { type: "button", class: "btn primary", onclick: () => signIn(area.value, err) }, signing ? "Waiting for Google…" : "Sign in with Google");
+    const link = (href, text) => el("a", { href, onclick: (e) => { e.preventDefault(); openUrl(href); } }, text);
+    const steps = el("ol", { class: "steps" },
+      el("li", {}, el("div", {}, el("b", {}, "Make a Google Cloud project. "), link(`${CONSOLE}/projectcreate`, "New project"), el("div", { class: "s" }, "Any name works, such as “Mail in Galaxia”."))),
+      el("li", {}, el("div", {}, el("b", {}, "Turn on the Gmail API. "), link(`${CONSOLE}/apis/library/gmail.googleapis.com`, "Gmail API"), el("div", { class: "s" }, "Press Enable."))),
+      el("li", {}, el("div", {}, el("b", {}, "Set up the consent screen. "), link(`${CONSOLE}/auth/overview`, "Google Auth Platform"),
+        el("div", { class: "s" }, "Choose External. Under Audience, add your own address as a test user, or publish the app for your own use."))),
+      el("li", {}, el("div", {}, el("b", {}, "Create an OAuth client. "), link(`${CONSOLE}/auth/clients/create`, "Create client"),
+        el("div", { class: "s" }, "Application type: Desktop app. Then download its JSON."))),
+      el("li", {}, el("div", {}, el("b", {}, "Paste the JSON below and sign in. "), el("div", { class: "s" }, "Mail asks only to read, organize, draft and send your mail. Agents never send: only you do. The JSON and your sign-in stay on this computer, readable only by you."))));
+    if (S.setup && !S.setup.google_ready) err.textContent = "Google's sign-in libraries aren't installed for Mail. Reinstall the app from Galaxia's Apps page.";
+    return el("div", { class: "scr" }, el("h2", {}, expired ? "Sign in to Google again" : "Connect Gmail"),
+      el("p", { class: "lead" }, expired ? "Your Google sign-in expired or was turned off. Sign in again to keep your mail in sync."
+        : "Mail uses your own Google Cloud OAuth client, so your mail goes straight from Google to this computer. Setting it up takes about five minutes."),
+      expired ? "" : steps, expired ? "" : drop, err,
+      el("div", { class: "row", style: "display:flex;gap:8px;align-items:center" }, btn, expired ? el("span", { class: "d", style: "color:var(--muted);font-size:12px" }, `Client ${S.setup.client}`) : ""));
+  }
+  async function signIn(json, err) {
+    err.textContent = "";
+    const tab = window.open("about:blank", "_blank");     // opened in the click itself, so it isn't blocked
+    try {
+      const got = await post("connect", { client_json: json || "" });
+      S.setup = got.setup;
+      if (tab) tab.location.href = got.auth_url; else openUrl(got.auth_url);
+      showScreen(setupScreen);
+    } catch (e) {
+      if (tab) tab.close();
+      err.textContent = why(e);
+    }
+  }
+
+  function showSettings(focus) { showScreen(() => settingsScreen(focus)); }
+  function settingsScreen(focus) {
+    const s = S.settings;
+    const save = async (patch) => {
+      try { const got = await post("settings", patch); S.settings = got.settings; S.splits = got.splits || S.splits; drawBar(); showScreen(() => settingsScreen()); }
+      catch (e) { toast(why(e)); }
+    };
+    const sw = (on, label, fn) => el("button", { type: "button", class: "switch", role: "switch", "aria-checked": String(!!on), "aria-label": label, onclick: fn });
+    const setRow = (label, desc, ctl) => el("div", { class: "set-row" }, el("div", {}, el("div", {}, label), desc ? el("div", { class: "d" }, desc) : ""), ctl);
+    const st = (S.setup && S.setup.status) || "off";
+    const account = el("div", { class: "card" }, el("h3", {}, "Account"),
+      S.setup && S.setup.provider === "sample" ? el("p", {}, `A sample mailbox (${S.account.address}): made-up mail for trying Mail.`)
+        : el("div", { class: "set-row" }, el("div", {}, el("div", {}, st === "connected" || st === "offline" ? `Connected as ${S.account.address || "…"}` : st === "expired" ? "Signed out: sign in again" : "Not connected"),
+          el("div", { class: "d" }, S.setup && S.setup.last_sync ? `Last synced ${window.agKit.ago(S.setup.last_sync)}` : (S.setup && S.setup.error) || "")),
+        st === "off" || st === "expired" ? el("button", { type: "button", class: "btn primary", onclick: () => showScreen(setupScreen) }, "Sign in")
+          : el("button", { type: "button", class: "btn danger", onclick: async () => { try { const got = await post("disconnect"); S.setup = got.setup; S.rows = []; showScreen(setupScreen); } catch (e) { toast(why(e)); } } }, "Disconnect")));
+    // splits
+    const builtIn = S.splits.filter((x) => x.builtin);
+    const mine = (s.splits || []);
+    const name = el("input", { type: "text", placeholder: "Name, e.g. Team", "aria-label": "Split name" });
+    const kind = el("select", { "aria-label": "Takes mail by" }, el("option", { value: "sender" }, "Sender"), el("option", { value: "domain" }, "Domain"), el("option", { value: "query" }, "Gmail search"));
+    const value = el("input", { type: "text", placeholder: "maya@example.com · example.com · from:(a OR b)", "aria-label": "Which mail" });
+    const splits = el("div", { class: "card", id: "set-splits" }, el("h3", {}, "Splits"),
+      el("p", { class: "d", style: "color:var(--muted);font-size:12px" }, "Your inbox, split into tabs. New mail is sorted by AI (or by Gmail's categories when AI sorting is off); your own splits come first."),
+      el("div", { class: "split-list" }, builtIn.map((x) => el("div", { class: "split-item" }, el("span", {}, x.name), el("span", { class: "k" }, "built in"))),
+        mine.map((x, i) => el("div", { class: "split-item" }, el("span", {}, x.name), el("span", { class: "k" }, `${{ sender: "from", domain: "domain", query: "search" }[x.kind]}: ${x.value}`), el("span", { class: "grow" }),
+          el("button", { type: "button", class: "btn quiet", "aria-label": `Remove the split ${x.name}`, onclick: () => save({ splits: mine.filter((_, k) => k !== i) }) }, "Remove")))),
+      el("div", { class: "add-split" }, name, kind, value, el("button", { type: "button", class: "btn", onclick: () => {
+        if (!name.value.trim() || !value.value.trim()) { toast("A split needs a name and which mail it takes."); return; }
+        save({ splits: [...mine, { name: name.value.trim(), kind: kind.value, value: value.value.trim() }] });
+      } }, "Add")));
+    const ai = s.ai || {};
+    const aiRowSet = (k, label, desc) => setRow(label, desc, sw(ai[k], label, () => save({ ai: { [k]: !ai[k] } })));
+    const aiCard = el("div", { class: "card" }, el("h3", {}, "AI"),
+      el("p", { class: "d", style: "color:var(--muted);font-size:12px" }, "Mail's own agent does this work, in batches, a few minutes apart. It drafts; it never sends."),
+      aiRowSet("labels", "Sort into splits and mark", "Important, Other, News, Notifications; Needs reply, Waiting, Meeting, FYI"),
+      aiRowSet("summaries", "Summaries", "A one-line summary above each thread"),
+      setRow("Summaries in the list", "In place of the first words of the message", sw(s.summary_in_list, "Summaries in the list", () => save({ summary_in_list: !s.summary_in_list }))),
+      aiRowSet("replies", "Instant replies", "2–3 short replies for threads that need one"),
+      aiRowSet("write", "Write with AI", `${MOD}J in a message`),
+      aiRowSet("ask", "Ask AI", "Questions about your mail, from ⌘K or ?"),
+      aiRowSet("autodrafts", "Follow-up drafts", "A draft when no one replied to a “Remind me”"),
+      S.setup && S.setup.ai_error ? el("div", { class: "err" }, S.setup.ai_error) : "");
+    const sel = (val, opts, fn, label) => { const x = el("select", { "aria-label": label }, opts.map(([v, t]) => el("option", { value: String(v), ...(String(v) === String(val) ? { selected: true } : {}) }, t))); x.addEventListener("change", () => fn(x.value)); return x; };
+    const sigBox = el("textarea", { class: "sig-box", "aria-label": "Signature", placeholder: "Your signature, added to every message" }, s.signature || "");
+    sigBox.addEventListener("change", () => save({ signature: sigBox.value }));
+    const vipIn = el("input", { type: "text", placeholder: "Add an address", "aria-label": "Add a VIP", style: "height:28px;border-radius:7px;border:1px solid var(--ring);background:var(--surface);padding:0 8px" });
+    vipIn.addEventListener("keydown", (e) => { if (e.key === "Enter" && vipIn.value.trim()) { e.preventDefault(); save({ vips: [...(s.vips || []), vipIn.value.trim()] }); } });
+    const general = el("div", { class: "card" }, el("h3", {}, "Sending and agents"),
+      setRow("Undo send", "How long a sent message waits, so you can take it back", sel(s.undo_seconds, [[0, "Off"], [5, "5 seconds"], [10, "10 seconds"], [20, "20 seconds"], [30, "30 seconds"]], (v) => save({ undo_seconds: Number(v) }), "Undo send")),
+      setRow("Tell agents about new mail", "Agents working with Mail get new mail as context", sel(s.tell_agents, [["important", "Important only"], ["all", "All new mail"], ["none", "None"]], (v) => save({ tell_agents: v }), "Tell agents")),
+      setRow("Pictures in messages", "Pictures from the web can tell senders you opened a message", sel(s.images, [["ask", "Ask first"], ["always", "Always show"]], (v) => save({ images: v }), "Pictures")),
+      setRow("Notifications", "For important mail, VIPs, snoozes and reminders", sw(s.notify, "Notifications", () => save({ notify: !s.notify }))),
+      el("div", {}, el("div", { style: "margin-bottom:6px" }, "Signature"), sigBox),
+      el("div", {}, el("div", { style: "margin-bottom:6px" }, "VIPs ", el("span", { class: "d", style: "color:var(--muted);font-size:12px" }, "— always notified")),
+        el("div", { class: "vips" }, (s.vips || []).map((v) => el("span", { class: "pchip" }, v, el("button", { type: "button", class: "x", "aria-label": `Remove ${v}`, onclick: () => save({ vips: s.vips.filter((x) => x !== v) }) }, icon("x", 10)))), vipIn)));
+    const out = el("div", { class: "scr" }, el("div", { style: "display:flex;align-items:center;gap:8px" }, iconBtn("back", "Back (Esc)", () => hideScreen()), el("h2", {}, "Settings")),
+      account, splits, aiCard, general,
+      el("p", { style: "color:var(--muted);font-size:12px" }, "Keys: J/K move · Enter open · E done · H snooze · S star · # trash · L label · V move · U unread · Z undo · / search · C compose · R reply · A reply all · F forward · ⌘K commands · ? Ask AI"));
+    if (focus === "splits") setTimeout(() => { const n = document.getElementById("set-splits"); if (n) { n.scrollIntoView({ block: "start" }); name.focus(); } }, 0);
+    return out;
+  }
+
+  // ---------------------------------------------------------------- keys (only when not typing; others pass to the page)
+  const typing = (t) => t && (t.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(t.tagName));
+  function nextSplit(d) {
+    if (!S.splits.length) return;
+    const i = S.splits.findIndex((s) => `split:${s.id}` === S.view);
+    const n = S.splits[(i + d + S.splits.length) % S.splits.length] || S.splits[0];
+    go(`split:${n.id}`);
+  }
+  function move(d) {
+    if (S.open) {
+      const i = S.rows.findIndex((r) => r.id === S.open);
+      const r = S.rows[i + d];
+      if (r) { S.cur = i + d; openThread(r.id); }
+      return;
+    }
+    if (!S.rows.length) return;
+    S.cur = Math.max(0, Math.min(S.rows.length - 1, S.cur + d));
+    drawList();
+  }
+  function toggleStar() {
+    const ids = targets();
+    const rows = S.rows.filter((r) => ids.includes(r.id));
+    const starred = S.open && S.thread ? S.thread.thread.starred : rows.every((r) => r.starred);
+    act(starred ? "unstar" : "star", ids);
+  }
+  let gPending = 0;
+  document.addEventListener("keydown", (e) => {
+    const mod = e.metaKey || e.ctrlKey;
+    if (mod && !e.shiftKey && !e.altKey && e.key.toLowerCase() === "k") { e.preventDefault(); if ($("palette").hidden) openPalette(); return; }
+    if (mod && e.key === "Enter" && S.compose) { e.preventDefault(); sendCompose(); return; }
+    if (typing(e.target) || mod || e.altKey) return;
+    if (!$("palette").hidden) return;
+    if (e.key === "Escape") {
+      if (!$("viewer").hidden) { e.preventDefault(); $("viewer").hidden = true; $("viewer").replaceChildren(); return; }
+      if (!$("pop").hidden) { e.preventDefault(); closePop(); return; }
+      if (S.compose && !S.compose.inline) { e.preventDefault(); closeCompose(true); return; }
+      if (!$("askpane").hidden) { e.preventDefault(); closeAsk(); return; }
+      if (S.screen) { e.preventDefault(); hideScreen(); return; }
+      if (S.open) { e.preventDefault(); closeThread(); return; }
+      if (S.picked.size) { e.preventDefault(); S.picked.clear(); drawList(); return; }
+      if (S.view.startsWith("search:")) { e.preventDefault(); go(keep.get("view", "split:important")); return; }
+      return;                                                // (the page's: Esc passes on)
+    }
+    if (S.screen && e.key !== "?") return;
+    const k = e.key;
+    if (gPending && Date.now() - gPending < 1200) {
+      gPending = 0;
+      const to = { i: "inbox", s: "starred", t: "sent", d: "drafts", e: "done", h: "snoozed", "!": "spam" }[k.toLowerCase()];
+      if (to) { e.preventDefault(); go(to); return; }
+    }
+    const t = targets();
+    const run = {
+      j: () => move(1), ArrowDown: () => move(1), k: () => move(-1), ArrowUp: () => move(-1),
+      Enter: () => { if (!S.open && S.rows[S.cur]) openRow(S.rows[S.cur]); }, o: () => { if (!S.open && S.rows[S.cur]) openRow(S.rows[S.cur]); },
+      e: () => act("done", t), E: () => act("inbox", t), "#": () => act("trash", t), "!": () => act("spam", t),
+      s: () => toggleStar(), u: () => { toggleRead(t); }, U: () => toggleRead(t),
+      h: () => snoozePicker(t, null), l: () => labelPicker(t, "label", null), v: () => labelPicker(t, "move", null),
+      z: () => undo(), "/": () => startSearch(), c: () => openCompose({ mode: "new" }),
+      r: () => { if (S.open) openCompose({ mode: "reply" }); }, a: () => { if (S.open) openCompose({ mode: "reply_all" }); },
+      R: () => { if (S.open) openCompose({ mode: "reply_all" }); }, f: () => { if (S.open) openCompose({ mode: "forward" }); },
+      x: () => { const r = S.rows[S.cur]; if (r && !S.open) pick(r.id, S.cur, false); },
+      "?": () => openAsk(), g: () => { gPending = Date.now(); },
+      Tab: () => nextSplit(e.shiftKey ? -1 : 1),
+      "[": () => toggleNav(),
+    }[k];
+    if (!run) return;
+    if (["e", "E", "#", "!", "s", "u", "U", "h", "l", "v"].includes(k) && !t.length) return;
+    e.preventDefault();
+    run();
+  });
+  $("nav-btn").append(icon("menu"));
+  $("nav-btn").addEventListener("click", () => toggleNav());
+  $("search-btn").querySelector(".sb-icon").append(icon("search", 14));
+  $("search-btn").addEventListener("click", () => startSearch());
+  $("ask-btn").append(icon("spark"));
+  $("ask-btn").addEventListener("click", () => ($("askpane").hidden ? openAsk() : closeAsk()));
+  $("settings-btn").append(icon("gear"));
+  $("settings-btn").addEventListener("click", () => (S.screen ? hideScreen() : showSettings()));
+  window.addEventListener("resize", () => { if (S.open) drawSide(); });
+
+  // ---------------------------------------------------------------- what the backend tells
+  galaxia.ui.onMessage((x) => {
+    if (x.counts) S.counts = x.counts;
+    switch (x.kind) {
+      case "status": {
+        const was = S.setup && S.setup.status;
+        S.setup = x.setup;
+        if (x.setup.status === "connected" && was !== "connected") { reload(); return; }
+        if (S.screen && (x.setup.status === "off" || x.setup.status === "expired" || x.setup.signing_in)) showScreen(setupScreen);
+        drawNav();
+        break;
+      }
+      case "synced": if (S.setup) S.setup.last_sync = x.at; drawNav(); break;
+      case "threads": case "activity": {
+        mergeRows(x.rows);
+        if (x.triaged) for (const id of x.triaged) S.triaging.delete(id);
+        if (x.kind === "activity" && x.item) {
+          S.activity = [x.item, ...S.activity.filter((a) => a.n !== x.item.n)].slice(0, 10);
+          if (!x.item.undone) toast(x.item.text, { action: "Undo", run: () => undoAgent(x.item.n) });
+        }
+        if (x.toast) toast(x.toast);
+        drawBar(); drawNav(); drawList();
+        if (S.open && x.rows && x.rows.some((r) => r.id === S.open)) openThread(S.open);
+        break;
+      }
+      case "new": drawBar(); drawNav(); if (isSplit(S.view) || S.view === "inbox") loadList({ cachedOnly: true }); if (S.open === x.thread) openThread(S.open); break;
+      case "triaging": S.triaging = new Set(x.threads || []); drawList(); if (S.open) drawThread(); break;
+      case "draft": {
+        const d = x.draft;
+        if (d.status === "pending" || d.status === "sending") S.drafts.set(d.id, d); else S.drafts.delete(d.id);
+        refreshThreadDrafts(); drawNav(); drawList();
+        if (d.status === "pending" && !S.compose && (!S.open || S.open !== d.thread)) toast(`${d.by_name || "An agent"} drafted “${d.subject || "a message"}”`, { action: "Open", run: () => (d.thread ? openThread(d.thread) : openCompose({ mode: "new", prefill: d, agentDraft: d.id })) });
+        break;
+      }
+      case "held": {
+        const h = x.held;
+        S.held = S.held.filter((y) => y.id !== h.id).concat(h.state === "waiting" ? [h] : []);
+        if (h.state === "failed") sentToast(h);
+        if (x.toast && h.state !== "failed") toast(x.toast);
+        drawNav(); if (S.view === "scheduled") drawList();
+        break;
+      }
+      case "sent": {
+        S.held = S.held.filter((y) => y.id !== x.held.id);
+        sentToast(x.held);
+        mergeRows(x.rows); drawNav(); drawList();
+        if (S.open && x.rows && x.rows.some((r) => r.id === S.open)) openThread(S.open);
+        break;
+      }
+      case "written": written(x); break;
+      case "answer": {
+        const a = S.asks.find((y) => y.request === x.request);
+        if (a) { a.answer = x.answer; a.rows = x.rows || []; drawAsk(); }
+        break;
+      }
+      case "settings": S.settings = x.settings; if (x.splits) S.splits = x.splits; drawBar(); drawList(); if (S.open) drawThread(); break;
+      case "labels": S.labels = x.labels || []; drawNav(); break;
+      case "agents": S.attached = x.attached || []; break;
+    }
+    drawCompact();
+  });
+
+  // a notification clicked: its thread opened; a link to Mail clicked in Chat: a thread, a message or a search
+  galaxia.notices.onOpen((where) => {
+    if (where && where.thread) { openThread(where.thread); post("notified", { thread: where.thread }).catch(() => {}); }
+  });
+  galaxia.links.onOpen((form, values) => {
+    const v = values || {};
+    if (form.startsWith("thread/")) openThread(v.id);
+    else if (form.startsWith("message/")) openThread(v.id, { message: v.id });
+    else if (form.startsWith("search/")) startSearch(decodeURIComponent(v.query || ""));
+  });
+
+  // minimized: the unread count in Important and the latest two senders
+  function drawCompact() {
+    if (S.mode !== "compact") return;
+    const imp = (S.counts.splits || {}).important || { unread: 0 };
+    const senders = [];
+    for (const r of S.view === "split:important" ? S.rows : []) { const n = nameOf(r.from); if (r.unread && n && !senders.includes(n)) senders.push(n); if (senders.length >= 2) break; }
+    window.agKit.patch($("compact"), [icon("unread", 15), el("span", { class: "n" }, imp.unread ? `${imp.unread} unread` : "Inbox zero"),
+      el("span", { class: "who" }, imp.unread ? `in Important${senders.length ? ` · ${senders.join(", ")}` : ""}` : "Important is clear")]);
+  }
+  galaxia.ui.mode((mode) => {
+    S.mode = mode;
+    $("app").classList.toggle("is-compact", mode === "compact");
+    if (mode === "compact") { drawCompact(); galaxia.ui.compactHeight(34).catch(() => {}); }
+  });
+
+  // ---------------------------------------------------------------- start
+  async function reload() {
+    let got;
+    try { got = await get("state"); } catch (e) { got = { setup: { status: "error", error: why(e) } }; }
+    S.setup = got.setup || S.setup;
+    S.settings = got.settings || S.settings;
+    S.account = got.account || {};
+    S.labels = got.labels || [];
+    S.splits = got.splits || S.splits;
+    S.counts = got.counts || S.counts;
+    S.drafts = new Map((got.drafts || []).map((d) => [d.id, d]));
+    S.activity = got.activity || [];
+    S.held = got.held || [];
+    S.searches = got.searches || [];
+    S.triaging = new Set(got.triaging || []);
+    const st = S.setup.status;
+    drawBar(); drawNav();
+    if (S.setup.provider !== "sample" && (st === "off" || (st === "expired" && !S.account.address))) { showScreen(setupScreen); return; }
+    if (!S.splits.some((s) => `split:${s.id}` === S.view) && isSplit(S.view)) S.view = "split:important";
+    await go(S.view);
+    drawCompact();
+  }
+  await reload();
+})();

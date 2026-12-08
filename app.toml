@@ -1,0 +1,147 @@
+# The user's Gmail beside their agents, used in the style of Superhuman: a split inbox, keyboard-first, with AI done by
+# the app's own agent (sorting new mail, one-line summaries, suggested replies, writing in the user's voice, answering
+# questions about the inbox) and tools for any agent attached to it: read, search, draft and label. Agents never
+# send mail: only the user's Send in the panel sends. (galaxia_mail/backend.py, a plain program written with
+# galaxia_app: a Python package, its dependencies Google's sign-in libraries in pyproject.toml.) One mailbox serves
+# every gatherer; each gatherer has one instance, and its agents use it when they work with it (access "task").
+name = "mail"
+label = "Mail"
+version = "1"
+description = "your Gmail, fast and keyboard-first, with AI that sorts, summarizes and drafts for you to send"
+instances = "one"
+access = "task"
+mark = "mark.svg"
+galaxia = "1.11"
+instructions = """Mail is the user's own Gmail, shown in the platform's Mail panel. Read it with mail_read: with no
+`thread`, what the user has open in the panel, their inbox by split (Important, Other, News, Notifications and their
+own) and the drafts waiting for them; with `thread` (a thread's id, a message's id, or "open": what the user has open
+in the panel), the whole thread; with `attachment` ("<message id>/<attachment id>", as mail_read shows it) an
+attachment's text (text, PDF) or the picture. mail_search takes Gmail's search syntax (from:, to:, subject:, is:unread,
+has:attachment, newer_than:7d, label:, in:anywhere ...) and lists the threads it finds.
+
+When the user opens a thread in the panel, you're told ("The user opened the thread ... in the Mail panel [thread
+<id>]"). The latest of these is what they're looking at: when they say "this", "this email", "here" or "that thread",
+they mean it -- read it (thread "open") before guessing from earlier in your conversation. New mail may reach you as
+stream messages ("New mail from ...") ending with [thread <id>].
+
+You never send mail. To write for the user, call mail_draft: kind "reply", "reply_all" or "forward" with the `thread`,
+or "new" with `to` and `subject`; `text` is the body in plain text, written as the user would (it is sent as them;
+Mail adds their signature). The draft waits in the Mail panel and in Gmail's Drafts, where the user sends it, edits it
+or discards it; you are told which. To change a draft still waiting, call mail_draft with its `draft` id and the new
+text. mail_label archives, stars, labels or snoozes threads in the user's own mailbox; the user sees what you did in
+the panel and can undo it. Do it only when the user asks.
+
+The app's own agent does Mail's AI: the app sends it messages starting "(Mail · ...)": to sort new threads (answer
+with mail_triage), to write a draft (mail_write), to answer a question about the inbox (mail_answer), or to draft a
+follow-up (mail_draft). Do exactly what such a message asks, and use mail_triage, mail_write and mail_answer for
+nothing else."""
+
+[[links]]
+form = "thread/<id>"
+about = "A thread: its id, as mail_read and mail_search show it."
+
+[[links]]
+form = "message/<id>"
+about = "A message: its id, as mail_read shows it. It opens in its thread."
+
+[[links]]
+form = "search/<query...>"
+about = "A search of the user's mail, in Gmail's search syntax (URL-encoded)."
+
+[agent]
+offered = true
+name = "Mail"
+
+[backend]
+command = ["python", "-m", "galaxia_mail.backend"]
+
+[panel]
+entry = "panel/index.html"
+compact = true
+
+[capabilities]
+message_agents = true
+notify = true
+context = true
+
+[asked]
+when = "(Mail · "
+pattern = '^(?=\(Mail · [^:)\n]*: ([^)\n]*)\))\(Mail · ([^:)\n]*):'
+otherwise = "From Mail"
+
+# (1.11) What its messages to its own agent are, as Chat and the list say them: its own asks, never the user's words.
+[[messages]]
+kind = "triage"
+shape = "notice"
+line = "Sort {count} new threads"
+
+[[messages]]
+kind = "write"
+shape = "notice"
+line = "Write: {what}"
+
+[[messages]]
+kind = "ask"
+shape = "notice"
+line = "Ask: {question}"
+
+[[messages]]
+kind = "followup"
+shape = "notice"
+line = "Draft a follow-up: {subject}"
+
+# the mailbox read again every minute (and the backend started with the platform), besides its own 30-second polling
+[[schedules]]
+name = "sync"
+every = "1m"
+
+[[tools]]
+name = "read"
+description = "The user's Gmail: with no `thread`, what they have open in the Mail panel, their inbox by split, and the drafts waiting for them; with `thread` (a thread's or a message's id, or \"open\"), the whole thread; with `attachment` (\"<message id>/<attachment id>\"), its text or picture."
+input_schema = { type = "object", properties = { thread = { type = "string", description = "a thread's id, a message's id (its thread), or \"open\": what the user has open in the Mail panel" }, attachment = { type = "string", description = "\"<message id>/<attachment id>\", as mail_read shows it" } } }
+
+[[tools]]
+name = "search"
+description = "Search the user's Gmail with Gmail's search syntax (words, from:, to:, subject:, is:unread, has:attachment, newer_than:7d, before:/after:YYYY/MM/DD, label:, in:anywhere); each hit names its thread, to read with mail_read."
+input_schema = { type = "object", properties = { query = { type = "string" }, limit = { type = "integer", description = "how many threads (default 20, at most 50)" } }, required = ["query"] }
+
+[[tools]]
+name = "draft"
+description = "Draft an email for the user to send: it waits in the Mail panel and in Gmail's Drafts, where they send, edit or discard it (you are told which). Nothing is sent by this tool. With `draft` (a waiting draft's id): that draft's text (and recipients or subject, if given) replaced."
+input_schema = { type = "object", properties = { kind = { type = "string", enum = ["new", "reply", "reply_all", "forward"], description = "new (the default without a thread), reply (the default with one), reply_all or forward" }, thread = { type = "string", description = "the thread it answers or forwards: its id, a message's id, or \"open\"" }, to = { type = "array", items = { type = "string" }, description = "addresses (\"Maya Chen <maya@example.com>\" or just the address); for a reply, by default who wrote last" }, cc = { type = "array", items = { type = "string" } }, bcc = { type = "array", items = { type = "string" } }, subject = { type = "string", description = "for a new message (a reply keeps the thread's)" }, text = { type = "string", description = "the body, in plain text, as the user would write it" }, draft = { type = "string", description = "a waiting draft's id, to change it" } }, required = ["text"] }
+
+[[tools]]
+name = "label"
+description = "Change threads in the user's own mailbox: archive, unarchive, star, unstar, label, unlabel, snooze (until a time), unsnooze, read, unread. The user sees what you did in the Mail panel and can undo it. Only when the user asks."
+input_schema = { type = "object", properties = { threads = { type = "array", items = { type = "string" }, description = "thread ids, or \"open\"" }, action = { type = "string", enum = ["archive", "unarchive", "star", "unstar", "label", "unlabel", "snooze", "unsnooze", "read", "unread"] }, label = { type = "string", description = "for label and unlabel: the label's name (made if it is new)" }, until = { type = "string", description = "for snooze: when it comes back, as an ISO time such as 2026-12-09T09:00" } }, required = ["threads", "action"] }
+
+[[tools]]
+name = "triage"
+description = "Only when a \"(Mail · triage ...)\" message asks: each thread's split, marks, one-line summary and suggested replies, saved for the Mail panel."
+input_schema = { type = "object", properties = { threads = { type = "array", items = { type = "object", properties = { id = { type = "string" }, split = { type = "string", enum = ["important", "other", "news", "notifications"] }, marks = { type = "array", items = { type = "string", enum = ["needs_reply", "waiting", "meeting", "fyi"] } }, summary = { type = "string", description = "one line, at most 90 characters" }, replies = { type = "array", items = { type = "string" }, description = "2-3 short replies in the user's voice, for a thread that needs one" } }, required = ["id"] } } }, required = ["threads"] }
+
+[[tools]]
+name = "write"
+description = "Only when a \"(Mail · write ...)\" message asks: the email's body you wrote, put in the user's compose box for them to edit and send."
+input_schema = { type = "object", properties = { request = { type = "string", description = "the request's id, from the message" }, text = { type = "string", description = "the body, in plain text" }, subject = { type = "string", description = "a subject, only for a new message without one" } }, required = ["request", "text"] }
+
+[[tools]]
+name = "answer"
+description = "Only when a \"(Mail · ask ...)\" message asks: the answer to the user's question about their mail, shown in the Mail panel with links to the threads it comes from."
+input_schema = { type = "object", properties = { request = { type = "string", description = "the question's id, from the message" }, answer = { type = "string" }, threads = { type = "array", items = { type = "string" }, description = "the ids of the threads the answer comes from" } }, required = ["request", "answer"] }
+
+[[events]]
+name = "mail.drafted"
+description = "An agent drafted an email for the user: {draft, thread, subject}."
+
+[[events]]
+name = "mail.sent"
+description = "The user sent an email from the panel: {thread, message, subject, draft (the agent's draft it was, or null)}."
+
+[[events]]
+name = "mail.discarded"
+description = "The user discarded an agent's draft: {draft, thread}."
+
+[[events]]
+name = "mail.agent_action"
+description = "An agent changed threads in the user's mailbox (mail_label): {action, threads, label}."

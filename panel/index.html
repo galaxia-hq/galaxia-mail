@@ -1,0 +1,46 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Mail</title>
+<link rel="stylesheet" href="/_galaxia/kit.css">
+<link rel="stylesheet" href="panel.css">
+</head>
+<body>
+<div id="app" class="mx">
+  <header id="bar" class="bar">
+    <button id="nav-btn" class="icon-btn" type="button" aria-label="Show folders" aria-expanded="false" aria-controls="nav"></button>
+    <nav id="splits" class="splits" role="tablist" aria-label="Splits"></nav>
+    <div class="bar-end">
+      <button id="search-btn" class="search-btn" type="button" aria-label="Search mail"><span class="sb-icon"></span><span class="sb-text">Search</span><kbd>/</kbd></button>
+      <button id="ask-btn" class="icon-btn ai" type="button" aria-label="Ask AI about your mail" title="Ask AI (?)"></button>
+      <button id="settings-btn" class="icon-btn" type="button" aria-label="Mail settings" title="Settings"></button>
+    </div>
+  </header>
+
+  <div id="body" class="body">
+    <aside id="nav" class="nav" aria-label="Folders"></aside>
+    <main id="main" class="main" tabindex="-1">
+      <div id="searchbar" class="searchbar" hidden></div>
+      <div id="list" class="list" role="listbox" aria-label="Threads" aria-multiselectable="true"></div>
+      <div id="thread" class="thread" hidden></div>
+      <div id="screen" class="screen" hidden></div>
+    </main>
+    <aside id="side" class="side" aria-label="About the sender" hidden></aside>
+    <aside id="askpane" class="askpane" aria-label="Ask AI" hidden></aside>
+  </div>
+
+  <div id="compose" class="compose" role="dialog" aria-label="New message" hidden></div>
+  <div id="pop" class="pop" hidden></div>
+  <div id="palette" class="palette" role="dialog" aria-modal="true" aria-label="Commands" hidden></div>
+  <div id="viewer" class="viewer" role="dialog" aria-modal="true" aria-label="Attachment" hidden></div>
+  <div id="toasts" class="toasts" role="status" aria-live="polite"></div>
+  <div id="compact" class="compact" hidden></div>
+</div>
+<script src="/_galaxia/kit.js"></script>
+<script src="/_galaxia/galaxia.js"></script>
+<script src="when.js"></script>
+<script src="panel.js"></script>
+</body>
+</html>
