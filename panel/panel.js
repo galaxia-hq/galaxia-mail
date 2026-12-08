@@ -1,5 +1,6 @@
-/* The Mail panel: the user's Gmail, Superhuman-style -- splits across the top, the folders beside, the list or the open
-thread, the sender beside that; keyboard-first, with a command palette (⌘K). What a message says is drawn as DOM nodes
+/* The Mail panel: the user's Gmail, Superhuman-style -- splits across the top, the folders beside (and, with two
+accounts or more, "All inboxes" and each account above them), the list or the open thread, the sender beside that;
+keyboard-first, with a command palette (⌘K). AI is shown with Galaxia's own mark (galaxia.svg). What a message says is drawn as DOM nodes
 from its text, never as HTML; a message's HTML is drawn in a sandboxed frame (srcdoc, no scripts, a strict CSP, remote
 pictures blocked until "Show images"). Links open through Galaxia (galaxia.ui.link). It reaches its backend
 (galaxia_mail/backend.py) with galaxia.request, and is told what changed with galaxia.ui.onMessage. */
@@ -24,7 +25,6 @@ pictures blocked until "Show images"). Links open through Galaxia (galaxia.ui.li
   const SVG = {
     menu: `<path d="M3 4.5h10M3 8h10M3 11.5h10"/>`,
     search: `<circle cx="7" cy="7" r="4.2"/><path d="M10.2 10.2 13.5 13.5"/>`,
-    spark: `<path d="M8 1.8 9.3 6.2 13.7 7.5 9.3 8.8 8 13.2 6.7 8.8 2.3 7.5 6.7 6.2z" fill="currentColor" stroke="none"/><path d="M13 1.5v2.6M11.7 2.8h2.6" />`,
     gear: `<circle cx="8" cy="8" r="2.1"/><path d="M8 1.8v1.6M8 12.6v1.6M1.8 8h1.6M12.6 8h1.6M3.6 3.6l1.1 1.1M11.3 11.3l1.1 1.1M3.6 12.4l1.1-1.1M11.3 4.7l1.1-1.1"/>`,
     done: `<path d="M3.2 8.4 6.4 11.4 12.8 4.8"/>`,
     snooze: `<circle cx="8" cy="8.6" r="5.2"/><path d="M8 5.8v2.8l1.9 1.3M3 2.6 4.6 1.4M13 2.6 11.4 1.4"/>`,
@@ -71,6 +71,10 @@ pictures blocked until "Show images"). Links open through Galaxia (galaxia.ui.li
   function iconBtn(name, label, onclick, extra = {}) {
     return el("button", { type: "button", class: "icon-btn", "aria-label": label, title: label, onclick, ...extra }, icon(name));
   }
+  // Galaxia's mark, wherever AI is shown: its own colours, sized to its line (about 14-16px inline, 18-20px in a header)
+  function gx(size = 15) {
+    return el("img", { src: "galaxia.svg", alt: "", class: "gx", width: String(size), height: String(size), draggable: "false", "aria-hidden": "true" });
+  }
 
   // ---------------------------------------------------------------- names, faces
   function hue(s) { let h = 7; for (const c of String(s)) h = (h * 31 + c.charCodeAt(0)) >>> 0; return h % 360; }
@@ -83,12 +87,15 @@ pictures blocked until "Show images"). Links open through Galaxia (galaxia.ui.li
     return el("span", { class: cls, "aria-hidden": "true", style: `--h:${hue((p && p.address) || nameOf(p))}` }, initials(nameOf(p)));
   }
   function said(p) { return p ? (p.name ? `${p.name} <${p.address}>` : p.address) : ""; }
-  const me = () => ((S.account && S.account.address) || "").toLowerCase();
+  // the user's own addresses: every account's, and each it sends from
+  const mine = () => new Set(S.accounts.flatMap((a) => [a.address, ...(a.send_as || []).map((x) => x.address)]).filter(Boolean).map((x) => x.toLowerCase()));
+  const isMe = (p) => !!p && mine().has((p.address || "").toLowerCase());
   function bytes(n) { return n < 1024 ? `${n} B` : n < 1048576 ? `${Math.round(n / 1024)} KB` : `${(n / 1048576).toFixed(1)} MB`; }
 
   // ---------------------------------------------------------------- what the panel holds
   const S = {
     setup: null, settings: { ai: {} }, account: {}, labels: [], splits: [], counts: { splits: {} },
+    accounts: [], scope: keep.get("scope", ""),
     drafts: new Map(), activity: [], held: [],
     view: keep.get("view", "split:important"),
     rows: [], cur: 0, picked: new Set(), anchor: null, loading: false, listError: "",
@@ -97,14 +104,42 @@ pictures blocked until "Show images"). Links open through Galaxia (galaxia.ui.li
     navOpen: keep.get("nav", window.innerWidth > 900), screen: null, undos: [], mode: "whole", attached: [],
   };
   const isSplit = (v) => v.startsWith("split:");
+  // ---------------------------------------------------------------- accounts: all together ("all"), or one (its key)
+  const many = () => S.accounts.length > 1;
+  const acct = (key) => S.accounts.find((a) => a.key === key) || null;
+  const defaultAcct = () => acct(S.setup && S.setup.default) || S.accounts[0] || null;
+  const scoped = () => (S.scope && S.scope !== "all" && acct(S.scope) ? S.scope : "");
+  const shown = (a) => (a ? a.label || a.address || "Account" : "");
+  // the counts of what is in view: every account's, or the scoped one's
+  function cnt() {
+    const k = scoped();
+    return (k && (S.counts.accounts || {})[k]) || S.counts || { splits: {} };
+  }
+  function acctDot(a, size = 8) {
+    return el("span", { class: "adot", style: `--c:${(a && a.color) || "var(--muted)"};width:${size}px;height:${size}px`, "aria-hidden": "true" });
+  }
+  function scopeTo(key) {
+    if (key !== "all" && !acct(key)) return;
+    if (S.scope === key) return;
+    S.scope = key;
+    keep.set("scope", key);
+    if (S.view.startsWith("label:") && key !== "all" && !S.view.startsWith(`label:${key}/`)) S.view = "split:important";
+    go(S.view);
+    toast(key === "all" ? "All inboxes" : shown(acct(key)), { id: "scope" });
+  }
   const VIEWS = {
     inbox: ["Inbox", "inbox"], starred: ["Starred", "star"], snoozed: ["Snoozed", "snooze"], reminders: ["Reminders", "reminder"],
     sent: ["Sent", "sent"], drafts: ["Drafts", "draft"], scheduled: ["Scheduled", "clock"], done: ["Done", "archive"],
     spam: ["Spam", "spam"], trash: ["Trash", "trash"],
   };
+  function labelOf(v) {
+    const [key, id] = v.slice(6).includes("/") ? v.slice(6).split("/") : [(defaultAcct() || {}).key, v.slice(6)];
+    const a = acct(key);
+    return { a, lb: ((a && a.labels) || S.labels).find((x) => x.id === id) };
+  }
   function viewName(v) {
     if (isSplit(v)) { const s = S.splits.find((x) => `split:${x.id}` === v); return s ? s.name : "Important"; }
-    if (v.startsWith("label:")) { const lb = S.labels.find((x) => `label:${x.id}` === v); return lb ? lb.name : "Label"; }
+    if (v.startsWith("label:")) { const { lb } = labelOf(v); return lb ? lb.name : "Label"; }
     if (v.startsWith("search:")) return `“${v.slice(7)}”`;
     return (VIEWS[v] || [v])[0];
   }
@@ -113,7 +148,7 @@ pictures blocked until "Show images"). Links open through Galaxia (galaxia.ui.li
   function drawBar() {
     const box = $("splits");
     const kids = S.splits.map((s, i) => {
-      const c = (S.counts.splits || {})[s.id] || { total: 0, unread: 0 };
+      const c = (cnt().splits || {})[s.id] || { total: 0, unread: 0 };
       const on = S.view === `split:${s.id}` && !S.screen;
       return el("button", {
         type: "button", role: "tab", class: `split${c.unread ? " has-unread" : ""}`, "aria-selected": String(on), "data-split": s.id,
@@ -127,17 +162,36 @@ pictures blocked until "Show images"). Links open through Galaxia (galaxia.ui.li
   function drawNav() {
     $("app").classList.toggle("nav-closed", !S.navOpen);
     $("nav-btn").setAttribute("aria-expanded", String(S.navOpen));
-    const c = S.counts || {};
+    const c = cnt();
     const inboxUnread = Object.values(c.splits || {}).reduce((a, x) => a + (x.unread || 0), 0);
     const n = { inbox: inboxUnread, snoozed: c.snoozed, reminders: c.reminders, drafts: c.drafts, scheduled: c.scheduled };
+    const closeNarrow = () => { if (window.innerWidth <= 760) toggleNav(false); };
     const item = (v, name, ic, count, extra = {}) => el("button", {
-      type: "button", class: "nav-item", "aria-current": String(S.view === v && !S.screen), onclick: () => { go(v); if (window.innerWidth <= 760) toggleNav(false); }, ...extra,
+      type: "button", class: "nav-item", "aria-current": String(S.view === v && !S.screen), onclick: () => { go(v); closeNarrow(); }, ...extra,
     }, ic, el("span", { class: "nm" }, name), el("span", { class: "n" }, count ? String(count) : ""));
     const kids = [
       el("div", { class: "nav-head" }, el("button", { type: "button", class: "compose-btn", onclick: () => openCompose({ mode: "new" }) }, icon("draft", 14), "Compose", el("kbd", {}, "C"))),
-      ...Object.entries(VIEWS).map(([v, [name, ic]]) => item(v, name, icon(ic), n[v])),
     ];
-    if (S.labels.length) {
+    if (many()) {      // All inboxes, then each account: its colour, its unread count; Ctrl+0..9
+      const k = scoped();
+      const per = S.counts.accounts || {};
+      const one = (key, name, dot, unread, i) => el("button", {
+        type: "button", class: "nav-item acct", "aria-current": String(key === "all" ? !k : k === key), "data-account": key,
+        title: `${name} (Ctrl+${i})`, onclick: () => { scopeTo(key); closeNarrow(); },
+      }, dot, el("span", { class: "nm" }, name), el("span", { class: "n" }, unread ? String(unread) : ""));
+      kids.push(el("div", { class: "accts", role: "group", "aria-label": "Accounts" },
+        one("all", "All inboxes", icon("inbox"), Object.values(per).reduce((t, x) => t + (x.unread || 0), 0), 0),
+        ...S.accounts.map((a, i) => one(a.key, shown(a), acctDot(a, 9), (per[a.key] || {}).unread, i + 1))));
+    }
+    kids.push(...Object.entries(VIEWS).map(([v, [name, ic]]) => item(v, name, icon(ic), n[v])));
+    const withLabels = S.accounts.filter((a) => (a.labels || []).length && (!scoped() || a.key === scoped()));
+    if (withLabels.length) {
+      kids.push(el("div", { class: "nav-sec" }, "Labels"));
+      for (const a of withLabels) {      // each account's labels under it
+        if (many()) kids.push(el("div", { class: "nav-sub" }, acctDot(a, 7), shown(a)));
+        for (const lb of a.labels) kids.push(item(`label:${a.key}/${lb.id}`, lb.name, el("span", { class: "sw", style: lb.color ? `--c:${lb.color}` : "" }), 0));
+      }
+    } else if (!S.accounts.length && S.labels.length) {
       kids.push(el("div", { class: "nav-sec" }, "Labels"));
       for (const lb of S.labels) kids.push(item(`label:${lb.id}`, lb.name, el("span", { class: "sw", style: lb.color ? `--c:${lb.color}` : "" }), 0));
     }
@@ -147,11 +201,19 @@ pictures blocked until "Show images"). Links open through Galaxia (galaxia.ui.li
       foot.append(el("div", { class: "activity" }, S.activity.slice(0, 4).map((a) => el("div", { class: `act-item${a.undone ? " undone" : ""}` },
         el("span", { class: "tx" }, a.text), a.undone ? "" : el("button", { type: "button", onclick: () => undoAgent(a.n) }, "Undo")))));
     }
-    const st = (S.setup && S.setup.status) || "off";
-    const words = { connected: S.setup && S.setup.last_sync ? `Synced ${window.agKit.ago(S.setup.last_sync)}` : "Connected", connecting: "Connecting…",
-      offline: "Offline: showing what's kept", expired: "Signed out: sign in again", error: "Can't reach Gmail", off: "Not connected" }[st] || st;
-    foot.append(el("span", { class: `conn ${st}`, title: (S.setup && S.setup.error) || "" }, el("span", { class: "dot" }), words));
-    if (S.account && S.account.address) foot.append(el("span", {}, S.account.address));
+    const words = (st, last) => ({ connected: last ? `Synced ${window.agKit.ago(last)}` : "Connected", connecting: "Connecting…",
+      offline: "Offline: showing what's kept", expired: "Signed out: sign in again", error: "Can't reach Gmail", off: "Not connected" }[st] || st);
+    if (many()) {      // each account's state, said when it isn't fine; else when the last sync was
+      const bad = S.accounts.filter((a) => a.status !== "connected" && a.status !== "connecting");
+      for (const a of bad) foot.append(el("button", { type: "button", class: `conn ${a.status}`, title: a.error || "", onclick: () => showSettings("accounts") },
+        el("span", { class: "dot" }), `${shown(a)}: ${words(a.status)}`));
+      if (!bad.length) foot.append(el("span", { class: "conn connected" }, el("span", { class: "dot" }), words("connected", S.setup && S.setup.last_sync)));
+    } else {
+      const a = S.accounts[0];
+      const st = (a && a.status) || (S.setup && S.setup.status) || "off";
+      foot.append(el("span", { class: `conn ${st}`, title: (a && a.error) || (S.setup && S.setup.error) || "" }, el("span", { class: "dot" }), words(st, a ? a.last_sync : S.setup && S.setup.last_sync)));
+      if (a && a.address) foot.append(el("span", {}, a.address));
+    }
     kids.push(foot);
     window.agKit.patch($("nav"), kids);
   }
@@ -174,12 +236,12 @@ pictures blocked until "Show images"). Links open through Galaxia (galaxia.ui.li
     const useSummary = S.settings.summary_in_list && ai.summaries;
     const thinking = useSummary && (S.triaging.has(r.id) || r.triaging) && !r.summary;
     const snip = thinking ? el("span", { class: "shimmer", "aria-label": "AI is summarizing" })
-      : el("span", { class: `snip${useSummary && r.summary ? " ai" : ""}` }, useSummary && r.summary ? r.summary : r.snippet);
+      : useSummary && r.summary ? el("span", { class: "snip ai", title: "AI summary" }, gx(13), r.summary) : el("span", { class: "snip" }, r.snippet);
     const chips = [];
     for (const m of r.marks || []) if (m !== "fyi") chips.push(el("span", { class: `chip mark ${m}` }, MARK[m] || m));
     if (r.snoozed && S.view === "snoozed") chips.push(el("span", { class: "chip snz" }, icon("snooze", 11), W.short(r.snoozed)));
     if (r.reminder && S.view === "reminders") chips.push(el("span", { class: "chip snz" }, icon("reminder", 11), W.short(r.reminder)));
-    for (const lb of r.labels || []) if (!S.view.startsWith("label:") || S.view !== `label:${lb.id}`) chips.push(el("span", { class: "chip lb", style: lb.color ? `--c:${lb.color}` : "" }, lb.name));
+    for (const lb of r.labels || []) if (!S.view.startsWith("label:") || S.view !== `label:${r.account}/${lb.id}`) chips.push(el("span", { class: "chip lb", style: lb.color ? `--c:${lb.color}` : "" }, lb.name));
     const agentDraft = [...S.drafts.values()].some((d) => d.thread === r.id);
     const who = r.who && r.who.length ? r.who.join(", ") : nameOf(r.from);
     const quick = el("span", { class: "quick" },
@@ -196,9 +258,10 @@ pictures blocked until "Show images"). Links open through Galaxia (galaxia.ui.li
       el("span", { class: "check", role: "checkbox", "aria-checked": String(S.picked.has(r.id)), "aria-label": "Select", onclick: (e) => { e.stopPropagation(); pick(r.id, i, e.shiftKey); } }, S.picked.has(r.id) ? icon("check", 11) : "")),
     el("span", { class: "who", title: who }, who, r.count > 1 ? el("span", { class: "cnt" }, String(r.count)) : ""),
     el("span", { class: "mid" }, el("span", { class: "subj" }, r.subject), chips.slice(0, 2), snip),
-    el("span", { class: "end" }, r.draft || agentDraft ? el("span", { class: `chip ${agentDraft ? "ai-d" : "draft"}` }, agentDraft ? "AI draft" : "Draft") : "",
+    el("span", { class: "end" }, r.draft || agentDraft ? el("span", { class: `chip ${agentDraft ? "ai-d" : "draft"}` }, agentDraft ? [gx(12), "AI draft"] : "Draft") : "",
       r.attachments ? el("span", { class: "ic", title: "Attachments" }, icon("clip", 13)) : "",
       r.starred ? el("span", { class: "ic", style: "color:var(--s4)", title: "Starred" }, icon("starOn", 13)) : "",
+      many() && !scoped() && acct(r.account) ? el("span", { class: "ic acct-ic", title: shown(acct(r.account)) }, acctDot(acct(r.account), 8)) : "",
       el("span", { class: "t" }, W.rowTime(r.last)), quick));
   }
   function quickBtn(ic, label, fn) {
@@ -321,7 +384,7 @@ pictures blocked until "Show images"). Links open through Galaxia (galaxia.ui.li
     S.loading = true; S.listError = "";
     drawList();
     try {
-      const got = await get(`list?${q({ view })}`);
+      const got = await get(`list?${q({ view, account: scoped() })}`);
       if (ask !== listAsk) return;
       if (view === "scheduled") S.held = (S.held || []).filter((h) => h.kind !== "later").concat(got.held || []);
       else S.rows = got.rows || [];
@@ -329,7 +392,7 @@ pictures blocked until "Show images"). Links open through Galaxia (galaxia.ui.li
       if (S.cur >= S.rows.length) S.cur = Math.max(0, S.rows.length - 1);
       drawList();
       if (!isSplit(view) && !["inbox", "scheduled", "reminders"].includes(view) && !opts.cachedOnly) {
-        const fresh = await get(`list?${q({ view, fresh: 1 })}`);
+        const fresh = await get(`list?${q({ view, fresh: 1, account: scoped() })}`);
         if (ask !== listAsk) return;
         S.rows = fresh.rows || [];
         if (S.cur >= S.rows.length) S.cur = Math.max(0, S.rows.length - 1);
@@ -343,6 +406,7 @@ pictures blocked until "Show images"). Links open through Galaxia (galaxia.ui.li
   }
   function belongs(r) {
     const v = S.view;
+    if (scoped() && r.account && r.account !== scoped()) return false;
     if (isSplit(v)) return r.inbox && !r.spam && !r.trash && `split:${r.split}` === v;
     if (v === "inbox") return r.inbox && !r.spam && !r.trash;
     if (v === "starred") return r.starred && !r.trash;
@@ -350,7 +414,7 @@ pictures blocked until "Show images"). Links open through Galaxia (galaxia.ui.li
     if (v === "trash") return r.trash;
     if (v === "done") return !r.inbox && !r.spam && !r.trash;
     if (v === "snoozed") return !!r.snoozed;
-    if (v.startsWith("label:")) return (r.labels || []).some((lb) => `label:${lb.id}` === v) && !r.trash;
+    if (v.startsWith("label:")) { const { a, lb } = labelOf(v); return !!lb && (!a || r.account === a.key) && (r.labels || []).some((x) => x.id === lb.id) && !r.trash; }
     return null;    // (sent, drafts, a search: as the list was read)
   }
   // rows the backend told: put in place, taken out, or added (in time order) where they belong now
@@ -426,6 +490,7 @@ pictures blocked until "Show images"). Links open through Galaxia (galaxia.ui.li
 
   function chipsOf(t) {
     const out = [];
+    if (many() && acct(t.account)) out.push(el("span", { class: "chip acct-chip", title: acct(t.account).address }, acctDot(acct(t.account), 7), shown(acct(t.account))));
     for (const m of t.marks || []) out.push(el("span", { class: `chip mark ${m}` }, MARK[m] || m));
     if (t.snoozed) out.push(el("span", { class: "chip snz" }, icon("snooze", 11), `Snoozed until ${W.ahead(t.snoozed)}`));
     if (t.reminder) out.push(el("span", { class: "chip snz" }, icon("reminder", 11), `Remind ${W.ahead(t.reminder)} if no reply`));
@@ -455,7 +520,7 @@ pictures blocked until "Show images"). Links open through Galaxia (galaxia.ui.li
     const ai = S.thread.ai || {};
     const aiOn = S.settings.ai || {};
     if (aiOn.summaries && (ai.summary || S.triaging.has(t.id))) {
-      body.append(el("div", { class: "summary", role: "note", "aria-label": "AI summary" }, el("span", { class: "ic" }, icon("spark", 14)),
+      body.append(el("div", { class: "summary", role: "note", "aria-label": "AI summary" }, gx(16),
         ai.summary ? el("span", {}, ai.summary) : el("span", { class: "shimmer", "aria-label": "AI is summarizing" })));
     }
     const msgs = t.messages;
@@ -466,7 +531,7 @@ pictures blocked until "Show images"). Links open through Galaxia (galaxia.ui.li
     for (const d of S.thread.drafts || []) body.append(agentDraftCard(d));
     if (aiOn.replies && (ai.replies || []).length && !(S.thread.drafts || []).length && !(S.compose && S.compose.inline)) {
       body.append(el("div", { class: "replies", "aria-label": "Suggested replies" }, ai.replies.map((txt) =>
-        el("button", { type: "button", class: "reply-chip", onclick: () => openCompose({ mode: "reply", text: txt }) }, el("span", { class: "ic" }, icon("spark", 12)), txt))));
+        el("button", { type: "button", class: "reply-chip", onclick: () => openCompose({ mode: "reply", text: txt }) }, gx(14), txt))));
     }
     if (!(S.compose && S.compose.inline)) {
       body.append(el("button", { type: "button", class: "reply-box", onclick: () => openCompose({ mode: "reply" }) },
@@ -489,7 +554,7 @@ pictures blocked until "Show images"). Links open through Galaxia (galaxia.ui.li
 
   function msgEl(m, last) {
     const folded = S.folded.has(m.id) && !last;
-    const to = [...(m.to || []), ...(m.cc || [])].map((p) => (p.address || "").toLowerCase() === me() ? "me" : nameOf(p)).join(", ");
+    const to = [...(m.to || []), ...(m.cc || [])].map((p) => (isMe(p) ? "me" : nameOf(p))).join(", ");
     const head = el("div", { class: "msg-head", onclick: () => { if (S.folded.has(m.id)) S.folded.delete(m.id); else if (!last) S.folded.add(m.id); drawThread(); } },
       face(m.from), el("div", { class: "msg-who" }, el("span", { class: "nm" }, m.mine ? "Me" : nameOf(m.from)),
         folded ? "" : el("span", { class: "ad" }, m.from && m.from.address ? `<${m.from.address}>` : ""),
@@ -619,9 +684,9 @@ pictures blocked until "Show images"). Links open through Galaxia (galaxia.ui.li
   function agentDraftCard(d) {
     const sending = d.status === "sending";
     return el("div", { class: "agent-draft", "aria-label": `Draft by ${d.by_name || "an agent"}` },
-      el("div", { class: "hd" }, el("span", { class: "ic" }, icon("spark", 13)), el("span", {}, d.why === "follow-up" ? "Follow-up drafted by " : "Drafted by ", el("b", {}, d.by_name || "an agent")),
+      el("div", { class: "hd" }, gx(15), el("span", {}, d.why === "follow-up" ? "Follow-up drafted by " : "Drafted by ", el("b", {}, d.by_name || "an agent")),
         el("span", { style: "margin-left:auto" }, sending ? "Sending…" : "Not sent")),
-      el("div", { class: "to" }, `To ${(d.to || []).map(said).join(", ")}`),
+      el("div", { class: "to" }, `To ${(d.to || []).map(said).join(", ")}`, d.data && d.data.from && (many() || (acct(d.data.account) || {}).send_as && acct(d.data.account).send_as.length > 1) ? ` · from ${d.data.from}` : ""),
       el("div", { class: "tx" }, d.text),
       el("div", { class: "acts" },
         el("button", { type: "button", class: "btn primary", disabled: sending, onclick: () => settleDraft(d, "send") }, icon("send", 13), "Send"),
@@ -840,14 +905,20 @@ pictures blocked until "Show images"). Links open through Galaxia (galaxia.ui.li
       const input = el("input", { type: "text", placeholder: mode === "move" ? "Move to…" : "Label as…", "aria-label": mode === "move" ? "Move to" : "Label" });
       const list = el("div", { class: "opts", role: "listbox" });
       const rows = S.rows.filter((r) => ids.includes(r.id));
-      const has = (lb) => (S.thread && ids.includes(S.thread.thread.id) ? S.thread.thread.labels : rows.flatMap((r) => r.labels || [])).some((x) => x.id === lb.id);
+      const open = S.thread && ids.includes(S.thread.thread.id) ? S.thread.thread : null;
+      // the labels of the threads' accounts, by name (a label is named, not by its id, so it fits threads of two accounts)
+      const keys = new Set([...rows.map((r) => r.account), open && open.account].filter(Boolean));
+      const pool = S.accounts.filter((a) => !keys.size || keys.has(a.key));
+      const labels = [];
+      for (const lb of pool.length ? pool.flatMap((a) => a.labels || []) : S.labels) if (!labels.some((x) => x.name.toLowerCase() === lb.name.toLowerCase())) labels.push(lb);
+      const has = (lb) => (open ? open.labels : rows.flatMap((r) => r.labels || [])).some((x) => x.name.toLowerCase() === lb.name.toLowerCase());
       const draw = () => {
         const f = input.value.trim().toLowerCase();
-        const items = S.labels.filter((lb) => !f || lb.name.toLowerCase().includes(f)).map((lb, k) =>
+        const items = labels.filter((lb) => !f || lb.name.toLowerCase().includes(f)).map((lb, k) =>
           el("button", { type: "button", class: "opt", role: "option", "aria-selected": String(k === 0), onclick: () => choose(lb) },
             el("span", { class: "sw", style: `width:9px;height:9px;border-radius:3px;background:${lb.color || "var(--muted)"}` }),
             el("span", { class: "nm" }, lb.name), mode === "label" && has(lb) ? el("span", { class: "on" }, icon("check", 14)) : ""));
-        if (f && !S.labels.some((lb) => lb.name.toLowerCase() === f))
+        if (f && !labels.some((lb) => lb.name.toLowerCase() === f))
           items.push(el("button", { type: "button", class: "opt", role: "option", "aria-selected": String(!items.length), onclick: () => choose({ id: "", name: input.value.trim() }) },
             icon("plus", 14), el("span", { class: "nm" }, `Create “${input.value.trim()}”`)));
         if (mode === "move" && (!f || "inbox".includes(f)))
@@ -855,14 +926,10 @@ pictures blocked until "Show images"). Links open through Galaxia (galaxia.ui.li
         list.replaceChildren(...items);
         nav.reset();
       };
-      const choose = async (lb) => {
+      const choose = (lb) => {          // (a new one is made by the backend, in each account that hasn't it)
         closePop();
-        let label = lb;
-        if (!lb.id) {
-          try { label = (await post("label/create", { name: lb.name })).label; S.labels.push(label); drawNav(); } catch (e) { toast(why(e)); return; }
-        }
-        const on = mode === "label" && has(label);
-        act(mode === "move" ? "move" : on ? "unlabel" : "label", ids, { label: label.id, labelName: label.name });
+        const on = mode === "label" && !!lb.id && has(lb);
+        act(mode === "move" ? "move" : on ? "unlabel" : "label", ids, { label: lb.name, labelName: lb.name });
       };
       const nav = listNav(input, () => [...list.querySelectorAll(".opt")], (o) => o && o.click());
       input.addEventListener("input", draw);
@@ -906,8 +973,8 @@ pictures blocked until "Show images"). Links open through Galaxia (galaxia.ui.li
     const t = S.thread && S.thread.thread;
     if (!t || !t.messages) return {};
     const msgs = t.messages, last = msgs[msgs.length - 1], li = lastInbound(msgs);
-    const mine = (p) => (p.address || "").toLowerCase() === me();
-    const out = { thread: t.id, in_reply_to: last.message_id || "", subject: t.subject };
+    // from the account the thread came to, and the address it was sent to (the backend's reply_from)
+    const out = { thread: t.id, in_reply_to: last.message_id || "", subject: t.subject, account: t.account || "", from: t.reply_from || "" };
     if (mode === "forward") {
       const sub = /^fwd?:/i.test(t.subject) ? t.subject : `Fwd: ${t.subject}`;
       const fw = `\n\n---------- Forwarded message ---------\nFrom: ${said(last.from)}\nDate: ${new Date(last.date * 1000).toLocaleString()}\nSubject: ${last.subject || t.subject}\nTo: ${(last.to || []).map(said).join(", ")}\n\n${last.text || ""}`;
@@ -917,18 +984,32 @@ pictures blocked until "Show images"). Links open through Galaxia (galaxia.ui.li
     out.to = li && !li.mine ? [li.from] : (last.to || []);
     if (mode === "reply_all") {
       const seen = new Set(out.to.map((p) => p.address));
-      out.cc = [...(li.to || []), ...(li.cc || [])].filter((p) => !mine(p) && !seen.has(p.address) && seen.add(p.address));
+      out.cc = [...(li.to || []), ...(li.cc || [])].filter((p) => !isMe(p) && !seen.has(p.address) && seen.add(p.address));
     }
     return out;
   }
 
+  function defaultFrom(key) {
+    const a = acct(key);
+    if (!a) return "";
+    const x = (a.send_as || []).find((y) => y.default) || (a.send_as || [])[0];
+    return (x ? x.address : a.address) || "";
+  }
+  function fromOptions(a) {
+    return a.send_as && a.send_as.length ? a.send_as : a.address ? [{ address: a.address, name: a.name }] : [];
+  }
   function openCompose(opts) {
     if (S.compose) closeCompose(true);
     const mode = opts.mode || "new";
     const inline = mode !== "new" && !!S.open && !!(S.thread && S.thread.thread.messages);
     const base = mode === "new" ? {} : replyDefaults(mode);
     const pre = opts.prefill || {};
+    // From: what it was (a draft's), else the thread's account and address, else the account in view, else the default
+    const preAcct = pre.account || (pre.data && pre.data.account) || "";
+    const account = acct(preAcct) ? preAcct : acct(base.account) ? base.account : scoped() || (defaultAcct() || {}).key || "";
+    const from = (acct(preAcct) && (pre.from || (pre.data && pre.data.from))) || (account === base.account && base.from) || defaultFrom(account);
     const C = {
+      account, from, draft_account: pre.draft_account || (pre.draft_id || opts.draftId ? preAcct || account : ""),
       mode, inline, to: (pre.to || base.to || []).map((p) => (typeof p === "string" ? personOf(p) : p)),
       cc: pre.cc || base.cc || [], bcc: pre.bcc || [], subject: pre.subject || base.subject || "",
       thread: pre.thread || base.thread || "", in_reply_to: pre.in_reply_to || base.in_reply_to || "", references: pre.references || "",
@@ -982,7 +1063,11 @@ pictures blocked until "Show images"). Links open through Galaxia (galaxia.ui.li
     const compose = gather(false);
     try {
       if (C.agent_draft) await post("draft/settle", { id: C.agent_draft, action: "edit", compose });
-      else { const got = await post("draft/save", { compose, draft_id: C.draft_id }); C.draft_id = got.draft_id; if (!C.thread && got.thread) C.thread = got.thread; }
+      else {
+        const got = await post("draft/save", { compose, draft_id: C.draft_id, draft_account: C.draft_account });
+        C.draft_id = got.draft_id; C.draft_account = got.account || C.account;
+        if (!C.thread && got.thread) C.thread = got.thread;
+      }
       C.saved = "Saved to Drafts";
     } catch { C.saved = "Not saved"; }
     const s = C.node && C.node.querySelector(".saved");
@@ -1058,8 +1143,17 @@ pictures blocked until "Show images"). Links open through Galaxia (galaxia.ui.li
     const title = { new: "New message", reply: "Reply", reply_all: "Reply all", forward: "Forward" }[C.mode];
     const head = el("div", { class: "c-head" }, el("span", {}, C.agent_draft ? `${title} · draft by an agent` : title), el("span", { class: "grow" }),
       C.inline ? "" : iconBtn("x", "Close (Esc)", () => closeCompose(true)));
-    const fields = [el("div", { class: "c-field" }, el("label", {}, "To"), peopleField(C, "to", "To"),
-      C.showCc ? "" : el("button", { type: "button", class: "tog", onclick: () => { C.showCc = true; drawCompose(); } }, "Cc Bcc"))];
+    const fields = [];
+    const froms = S.accounts.flatMap((a) => fromOptions(a).map((x) => [a, x]));
+    if (froms.length > 1) {      // From: each account's addresses (Gmail's sendAs), grouped by account
+      const opt = (a, x) => el("option", { value: `${a.key} ${x.address}`, ...(a.key === C.account && x.address === C.from ? { selected: true } : {}) }, x.name ? `${x.name} <${x.address}>` : x.address);
+      const sel = el("select", { class: "from-sel", "aria-label": "From" }, many()
+        ? S.accounts.map((a) => el("optgroup", { label: shown(a) }, fromOptions(a).map((x) => opt(a, x)))) : froms.map(([a, x]) => opt(a, x)));
+      sel.addEventListener("change", () => { const [k, addr] = sel.value.split(" "); C.account = k; C.from = addr; changed(); drawCompose(); });
+      fields.push(el("div", { class: "c-field from" }, el("label", {}, "From"), many() ? acctDot(acct(C.account), 8) : "", sel));
+    }
+    fields.push(el("div", { class: "c-field" }, el("label", {}, "To"), peopleField(C, "to", "To"),
+      C.showCc ? "" : el("button", { type: "button", class: "tog", onclick: () => { C.showCc = true; drawCompose(); } }, "Cc Bcc")));
     if (C.showCc) fields.push(el("div", { class: "c-field" }, el("label", {}, "Cc"), peopleField(C, "cc", "Cc")),
       el("div", { class: "c-field" }, el("label", {}, "Bcc"), peopleField(C, "bcc", "Bcc")));
     if (C.mode === "new" || C.mode === "forward") {
@@ -1073,11 +1167,11 @@ pictures blocked until "Show images"). Links open through Galaxia (galaxia.ui.li
       tool("link", "Link", (e) => linkPop(e.currentTarget)), tool("ul", "Bulleted list", () => format("insertUnorderedList")),
       tool("ol", "Numbered list", () => format("insertOrderedList")));
     const parts = [head, ...fields, toolbar];
-    if (C.ai.waiting) parts.push(el("div", { class: "ai-working", role: "status" }, icon("spark", 14), el("span", {}, "Writing in your voice…"), el("span", { class: "shimmer" }),
+    if (C.ai.waiting) parts.push(el("div", { class: "ai-working", role: "status" }, gx(16), el("span", {}, "Writing in your voice…"), el("span", { class: "shimmer" }),
       el("button", { type: "button", class: "btn quiet", onclick: () => { C.ai.waiting = null; C.editor.classList.remove("thinking"); drawCompose(); } }, "Cancel")));
     C.editor.classList.toggle("thinking", !!C.ai.waiting);
     parts.push(C.editor);
-    const sig = (S.settings.signature || "").trim();
+    const sig = sigOf(C);
     if (sig) parts.push(el("div", { class: "sig", "aria-label": "Signature" }, sig));
     const files = [...C.forwardFiles.map((a) => ({ ...a, fw: true })), ...C.attachments];
     if (files.length) parts.push(el("div", { class: "c-atts" }, files.map((a, i) => el("span", { class: "pchip" }, icon("clip", 11), ` ${a.name}`,
@@ -1090,7 +1184,7 @@ pictures blocked until "Show images"). Links open through Galaxia (galaxia.ui.li
       iconBtn("clock", C.sendAt ? "Change when it sends" : "Send later", (e) => snoozePicker([], e.currentTarget, { send: true, onPick: (at) => { C.sendAt = at; drawCompose(); } }), { class: `icon-btn${C.sendAt ? " on" : ""}` }),
       iconBtn("bell", C.remind ? `Remind me if no reply in ${C.remind} day${C.remind === 1 ? "" : "s"}` : "Remind me if no reply", (e) => remindPop(e.currentTarget), { class: `icon-btn${C.remind ? " on" : ""}` }),
       iconBtn("clip", "Attach files", () => fileIn.click()), fileIn,
-      (S.settings.ai || {}).write ? iconBtn("spark", `Write with AI (${MOD}J)`, () => toggleAi(), { class: "icon-btn ai", "aria-pressed": String(C.ai.open) }) : "",
+      (S.settings.ai || {}).write ? el("button", { type: "button", class: "icon-btn ai", "aria-label": `Write with AI (${MOD}J)`, title: `Write with AI (${MOD}J)`, "aria-pressed": String(C.ai.open), onclick: () => toggleAi() }, gx(18)) : "",
       el("span", { class: "grow" }),
       C.sendAt ? el("span", { class: "c-note" }, `Sends ${W.ahead(new Date(C.sendAt * 1000))}`, el("button", { type: "button", "aria-label": "Send now instead", onclick: () => { C.sendAt = null; drawCompose(); } }, icon("x", 11))) : "",
       C.remind ? el("span", { class: "c-note" }, icon("bell", 12), `${C.remind}d`) : "",
@@ -1150,7 +1244,7 @@ pictures blocked until "Show images"). Links open through Galaxia (galaxia.ui.li
     });
     setTimeout(() => input.focus(), 0);
     const has = C.editor.textContent.trim().length > 0;
-    return el("div", { class: "ai-row" }, el("span", { class: "ic" }, icon("spark", 15)), input,
+    return el("div", { class: "ai-row" }, gx(16), input,
       has ? el("span", { class: "changes" }, [["shorter", "Shorter"], ["friendlier", "Friendlier"], ["formal", "More formal"], ["grammar", "Fix grammar"]].map(([k, label]) =>
         el("button", { type: "button", onclick: () => askWrite("", k) }, label))) : "");
   }
@@ -1179,17 +1273,22 @@ pictures blocked until "Show images"). Links open through Galaxia (galaxia.ui.li
   }
 
   // what the compose box holds, as the backend takes it
+  function sigOf(C) {
+    const a = acct(C.account);
+    return ((a ? a.signature : S.settings.signature) || "").trim();
+  }
   function gather(withSig = true) {
     const C = S.compose;
     let html = C.editor.innerHTML, text = C.editor.innerText.replace(/\n{3,}/g, "\n\n").trim();
-    const sig = (S.settings.signature || "").trim();
+    const sig = sigOf(C);
     if (withSig && sig) {
       text += `\n\n${sig}`;
       const d = document.createElement("div"); d.textContent = sig;
       html += `<br><div style="color:#555;white-space:pre-wrap">${d.innerHTML}</div>`;
     }
     return { to: C.to, cc: C.cc, bcc: C.bcc, subject: C.subject, text, html, thread: C.thread, in_reply_to: C.in_reply_to,
-      references: C.references, draft_id: C.draft_id, forward_of: C.forward_of, attachments: C.attachments };
+      references: C.references, draft_id: C.draft_id, forward_of: C.forward_of, attachments: C.attachments,
+      account: C.account, from: C.from, draft_account: C.draft_account };
   }
   function composeKeys(e) {
     const mod = e.metaKey || e.ctrlKey;
@@ -1254,12 +1353,12 @@ pictures blocked until "Show images"). Links open through Galaxia (galaxia.ui.li
   async function discardCompose() {
     const C = S.compose;
     if (!C) return;
-    const { agent_draft: agent, draft_id: did } = C;
+    const { agent_draft: agent, draft_id: did, draft_account: dacct } = C;
     S.compose.dirty = false;
     closeCompose(false);
     try {
       if (agent) { await post("draft/settle", { id: agent, action: "discard" }); toast("Draft discarded. The agent was told."); }
-      else if (did) { await post("draft/delete", { draft_id: did }); toast("Draft discarded."); }
+      else if (did) { await post("draft/delete", { draft_id: did, account: dacct }); toast("Draft discarded."); }
     } catch (e) { toast(why(e)); }
   }
 
@@ -1322,7 +1421,12 @@ pictures blocked until "Show images"). Links open through Galaxia (galaxia.ui.li
     ];
     for (const [v, [name]] of Object.entries(VIEWS)) cmds.push({ name: `Go to ${name}`, key: { inbox: "G I", starred: "G S", sent: "G T", drafts: "G D", done: "G E", snoozed: "G H", spam: "G !" }[v] || "", run: () => go(v) });
     for (const s of S.splits) cmds.push({ name: `Go to ${s.name}`, key: "", run: () => go(`split:${s.id}`) });
-    for (const lb of S.labels) cmds.push({ name: `Go to label ${lb.name}`, key: "", run: () => go(`label:${lb.id}`) });
+    if (many()) {
+      cmds.push({ name: "Switch to All inboxes", key: "Ctrl 0", run: () => scopeTo("all") });
+      S.accounts.forEach((a, i) => cmds.push({ name: `Switch to ${shown(a)}${a.label ? ` (${a.address})` : ""}`, key: i < 9 ? `Ctrl ${i + 1}` : "", run: () => scopeTo(a.key) }));
+    }
+    for (const a of S.accounts) for (const lb of a.labels || []) cmds.push({ name: `Go to label ${lb.name}${many() ? ` · ${shown(a)}` : ""}`, key: "", run: () => { if (scoped() && scoped() !== a.key) scopeTo("all"); go(`label:${a.key}/${lb.id}`); } });
+    cmds.push({ name: "Add an account", key: "", run: () => addAccount() });
     return cmds.filter((c) => !c.when || c.when());
   }
   function fuzzy(name, f) {
@@ -1347,7 +1451,7 @@ pictures blocked until "Show images"). Links open through Galaxia (galaxia.ui.li
       if (f && (S.settings.ai || {}).ask) shown.push({ name: `Ask AI: “${input.value.trim()}”`, key: "↵", ask: true, run: () => openAsk(input.value.trim()) });
       at = Math.min(at, Math.max(0, shown.length - 1));
       list.replaceChildren(...shown.map((c, k) => el("button", { type: "button", role: "option", class: `cmd${c.ask || c.ai ? " ask" : ""}`, "aria-selected": String(k === at),
-        onclick: () => { close(); c.run(); } }, el("span", { class: "ic" }, icon(c.ask || c.ai ? "spark" : "chevron", 14)), el("span", { class: "nm" }, c.name),
+        onclick: () => { close(); c.run(); } }, el("span", { class: "ic" }, c.ask || c.ai ? gx(16) : icon("chevron", 14)), el("span", { class: "nm" }, c.name),
         c.key ? el("kbd", {}, c.key) : "")));
     };
     input.addEventListener("input", () => { at = 0; draw(); });
@@ -1406,7 +1510,7 @@ pictures blocked until "Show images"). Links open through Galaxia (galaxia.ui.li
       }
       log.append(ans);
     }
-    pane.replaceChildren(el("div", { class: "ask-head" }, el("span", { class: "ic" }, icon("spark", 15)), "Ask AI", el("span", { class: "grow" }),
+    pane.replaceChildren(el("div", { class: "ask-head" }, gx(20), "Ask AI", el("span", { class: "grow" }),
       iconBtn("x", "Close (Esc)", () => closeAsk())), log, el("div", { class: "ask-in" }, input));
     log.scrollTop = log.scrollHeight;
     input.focus();
@@ -1425,11 +1529,16 @@ pictures blocked until "Show images"). Links open through Galaxia (galaxia.ui.li
   function hideScreen() { S.screen = null; $("screen").hidden = true; $("list").hidden = false; drawBar(); drawNav(); drawList(); }
 
   const CONSOLE = "https://console.cloud.google.com";
-  function setupScreen() {
+  // the sign-in screen: Mail's first account (the OAuth client set up, step by step), another account (the client
+  // kept), or an account signed in again (`again`: its key)
+  function setupScreen(again) {
     const st = (S.setup && S.setup.status) || "off";
-    const expired = st === "expired" && S.setup.client;
+    const kept = !!(S.setup && S.setup.client);
+    const re = acct(again) || (!many() && st === "expired" && kept ? S.accounts[0] : null);
+    const adding = !re && kept && S.accounts.length > 0;
     const area = el("textarea", { placeholder: "Paste the client JSON here, or drop the file you downloaded", "aria-label": "OAuth client JSON", spellcheck: "false" });
-    const err = el("div", { class: "err", role: "alert" }, S.setup && S.setup.error && st !== "connecting" ? S.setup.error : "");
+    const said = (S.setup && (S.setup.sign_error || (!S.accounts.length && st !== "connecting" && S.setup.error))) || "";
+    const err = el("div", { class: "err", role: "alert" }, said);
     const drop = el("div", { class: "drop" }, area);
     drop.addEventListener("dragover", (e) => { e.preventDefault(); drop.classList.add("over"); });
     drop.addEventListener("dragleave", () => drop.classList.remove("over"));
@@ -1441,16 +1550,21 @@ pictures blocked until "Show images"). Links open through Galaxia (galaxia.ui.li
       el("li", {}, el("div", {}, el("b", {}, "Make a Google Cloud project. "), link(`${CONSOLE}/projectcreate`, "New project"), el("div", { class: "s" }, "Any name works, such as “Mail in Galaxia”."))),
       el("li", {}, el("div", {}, el("b", {}, "Turn on the Gmail API. "), link(`${CONSOLE}/apis/library/gmail.googleapis.com`, "Gmail API"), el("div", { class: "s" }, "Press Enable."))),
       el("li", {}, el("div", {}, el("b", {}, "Set up the consent screen. "), link(`${CONSOLE}/auth/overview`, "Google Auth Platform"),
-        el("div", { class: "s" }, "Choose External. Under Audience, add your own address as a test user, or publish the app for your own use."))),
+        el("div", { class: "s" }, "Choose External. Under Audience, add your own address as a test user (and each account you'll add), or publish the app for your own use."))),
       el("li", {}, el("div", {}, el("b", {}, "Create an OAuth client. "), link(`${CONSOLE}/auth/clients/create`, "Create client"),
         el("div", { class: "s" }, "Application type: Desktop app. Then download its JSON."))),
       el("li", {}, el("div", {}, el("b", {}, "Paste the JSON below and sign in. "), el("div", { class: "s" }, "Mail asks only to read, organize, draft and send your mail. Agents never send: only you do. The JSON and your sign-in stay on this computer, readable only by you."))));
     if (S.setup && !S.setup.google_ready) err.textContent = "Google's sign-in libraries aren't installed for Mail. Reinstall the app from Galaxia's Apps page.";
-    return el("div", { class: "scr" }, el("h2", {}, expired ? "Sign in to Google again" : "Connect Gmail"),
-      el("p", { class: "lead" }, expired ? "Your Google sign-in expired or was turned off. Sign in again to keep your mail in sync."
-        : "Mail uses your own Google Cloud OAuth client, so your mail goes straight from Google to this computer. Setting it up takes about five minutes."),
-      expired ? "" : steps, expired ? "" : drop, err,
-      el("div", { style: "display:flex;gap:8px;align-items:center" }, btn, expired ? el("span", { class: "d", style: "color:var(--muted);font-size:12px" }, `Client ${S.setup.client}`) : ""));
+    const other = el("details", { class: "other-client" }, el("summary", {}, "Use a different OAuth client"), drop);
+    const title = re ? `Sign in to ${re.address || "Google"} again` : adding ? "Add a Google account" : "Connect Gmail";
+    const lead = re ? `The sign-in for ${re.address || "this account"} expired or was turned off. Sign in again, choosing that account on Google's page, to keep its mail in sync.`
+      : adding ? "Sign in with another Google account. Mail uses the OAuth client you set up before, so this takes a moment. Choose the account on Google's page."
+        : "Mail uses your own Google Cloud OAuth client, so your mail goes straight from Google to this computer. Setting it up takes about five minutes.";
+    return el("div", { class: "scr" },
+      el("div", { style: "display:flex;align-items:center;gap:8px" }, S.accounts.length ? iconBtn("back", "Back (Esc)", () => showSettings("accounts")) : "", el("h2", {}, title)),
+      el("p", { class: "lead" }, lead),
+      re || adding ? "" : steps, re || adding ? (adding ? other : "") : drop, err,
+      el("div", { style: "display:flex;gap:8px;align-items:center" }, btn, kept ? el("span", { class: "d", style: "color:var(--muted);font-size:12px" }, `Client ${S.setup.client}`) : ""));
   }
   async function signIn(json, err) {
     err.textContent = "";
@@ -1465,8 +1579,21 @@ pictures blocked until "Show images"). Links open through Galaxia (galaxia.ui.li
       err.textContent = why(e);
     }
   }
+  // another account: on Google, its sign-in; on the sample mailbox, the next made-up account at once
+  async function addAccount(again) {
+    if (S.setup && S.setup.provider === "sample") {
+      try {
+        const got = await post("connect", {});
+        S.setup = got.setup; S.accounts = got.setup.accounts || S.accounts;
+        toast(`Added ${shown(acct(got.added))}`);
+        await reload(S.screen ? "accounts" : "");
+      } catch (e) { toast(why(e)); }
+      return;
+    }
+    showScreen(() => setupScreen(again));
+  }
 
-  function showSettings(focus) { showScreen(() => settingsScreen(focus)); }
+  function showSettings(focus) { removing = ""; showScreen(() => settingsScreen(focus)); }
   function settingsScreen(focus) {
     const s = S.settings;
     const save = async (patch) => {
@@ -1475,13 +1602,7 @@ pictures blocked until "Show images"). Links open through Galaxia (galaxia.ui.li
     };
     const sw = (on, label, fn) => el("button", { type: "button", class: "switch", role: "switch", "aria-checked": String(!!on), "aria-label": label, onclick: fn });
     const setRow = (label, desc, ctl) => el("div", { class: "set-row" }, el("div", {}, el("div", {}, label), desc ? el("div", { class: "d" }, desc) : ""), ctl);
-    const st = (S.setup && S.setup.status) || "off";
-    const account = el("div", { class: "card" }, el("h3", {}, "Account"),
-      S.setup && S.setup.provider === "sample" ? el("p", {}, `A sample mailbox (${S.account.address}): made-up mail for trying Mail.`)
-        : el("div", { class: "set-row" }, el("div", {}, el("div", {}, st === "connected" || st === "offline" ? `Connected as ${S.account.address || "…"}` : st === "expired" ? "Signed out: sign in again" : "Not connected"),
-          el("div", { class: "d" }, S.setup && S.setup.last_sync ? `Last synced ${window.agKit.ago(S.setup.last_sync)}` : (S.setup && S.setup.error) || "")),
-        st === "off" || st === "expired" ? el("button", { type: "button", class: "btn primary", onclick: () => showScreen(setupScreen) }, "Sign in")
-          : el("button", { type: "button", class: "btn danger", onclick: async () => { try { const got = await post("disconnect"); S.setup = got.setup; S.rows = []; showScreen(setupScreen); } catch (e) { toast(why(e)); } } }, "Disconnect")));
+    const account = accountsCard();
     // splits
     const builtIn = S.splits.filter((x) => x.builtin);
     const mine = (s.splits || []);
@@ -1499,7 +1620,7 @@ pictures blocked until "Show images"). Links open through Galaxia (galaxia.ui.li
       } }, "Add")));
     const ai = s.ai || {};
     const aiRowSet = (k, label, desc) => setRow(label, desc, sw(ai[k], label, () => save({ ai: { [k]: !ai[k] } })));
-    const aiCard = el("div", { class: "card" }, el("h3", {}, "AI"),
+    const aiCard = el("div", { class: "card" }, el("h3", { class: "with-mark" }, gx(18), "AI"),
       el("p", { class: "d", style: "color:var(--muted);font-size:12px" }, "Mail's own agent does this work, in batches, a few minutes apart. It drafts; it never sends."),
       aiRowSet("labels", "Sort into splits and mark", "Important, Other, News, Notifications; Needs reply, Waiting, Meeting, FYI"),
       aiRowSet("summaries", "Summaries", "A one-line summary above each thread"),
@@ -1510,8 +1631,6 @@ pictures blocked until "Show images"). Links open through Galaxia (galaxia.ui.li
       aiRowSet("autodrafts", "Follow-up drafts", "A draft when no one replied to a “Remind me”"),
       S.setup && S.setup.ai_error ? el("div", { class: "err" }, S.setup.ai_error) : "");
     const sel = (val, opts, fn, label) => { const x = el("select", { "aria-label": label }, opts.map(([v, t]) => el("option", { value: String(v), ...(String(v) === String(val) ? { selected: true } : {}) }, t))); x.addEventListener("change", () => fn(x.value)); return x; };
-    const sigBox = el("textarea", { class: "sig-box", "aria-label": "Signature", placeholder: "Your signature, added to every message" }, s.signature || "");
-    sigBox.addEventListener("change", () => save({ signature: sigBox.value }));
     const vipIn = el("input", { type: "text", placeholder: "Add an address", "aria-label": "Add a VIP", style: "height:28px;border-radius:7px;border:1px solid var(--ring);background:var(--surface);padding:0 8px" });
     vipIn.addEventListener("keydown", (e) => { if (e.key === "Enter" && vipIn.value.trim()) { e.preventDefault(); save({ vips: [...(s.vips || []), vipIn.value.trim()] }); } });
     const general = el("div", { class: "card" }, el("h3", {}, "Sending and agents"),
@@ -1519,14 +1638,65 @@ pictures blocked until "Show images"). Links open through Galaxia (galaxia.ui.li
       setRow("Tell agents about new mail", "Agents working with Mail get new mail as context", sel(s.tell_agents, [["important", "Important only"], ["all", "All new mail"], ["none", "None"]], (v) => save({ tell_agents: v }), "Tell agents")),
       setRow("Pictures in messages", "Pictures from the web can tell senders you opened a message", sel(s.images, [["ask", "Ask first"], ["always", "Always show"]], (v) => save({ images: v }), "Pictures")),
       setRow("Notifications", "For important mail, VIPs, snoozes and reminders", sw(s.notify, "Notifications", () => save({ notify: !s.notify }))),
-      el("div", {}, el("div", { style: "margin-bottom:6px" }, "Signature"), sigBox),
       el("div", {}, el("div", { style: "margin-bottom:6px" }, "VIPs ", el("span", { class: "d", style: "color:var(--muted);font-size:12px" }, "— always notified")),
         el("div", { class: "vips" }, (s.vips || []).map((v) => el("span", { class: "pchip" }, v, el("button", { type: "button", class: "x", "aria-label": `Remove ${v}`, onclick: () => save({ vips: s.vips.filter((x) => x !== v) }) }, icon("x", 10)))), vipIn)));
     const out = el("div", { class: "scr" }, el("div", { style: "display:flex;align-items:center;gap:8px" }, iconBtn("back", "Back (Esc)", () => hideScreen()), el("h2", {}, "Settings")),
       account, splits, aiCard, general,
-      el("p", { style: "color:var(--muted);font-size:12px" }, "Keys: J/K move · Enter open · E done · H snooze · S star · # trash · L label · V move · U unread · Z undo · / search · C compose · R reply · A reply all · F forward · ⌘K commands · ? Ask AI"));
+      el("p", { style: "color:var(--muted);font-size:12px" }, `Keys: J/K move · Enter open · E done · H snooze · S star · # trash · L label · V move · U unread · Z undo · / search · C compose · R reply · A reply all · F forward · ⌘K commands · ? Ask AI${many() ? " · Ctrl+1…9 an account · Ctrl+0 All inboxes" : ""}`));
     if (focus === "splits") setTimeout(() => { const n = document.getElementById("set-splits"); if (n) { n.scrollIntoView({ block: "start" }); name.focus(); } }, 0);
+    if (focus === "accounts") setTimeout(() => { const n = document.getElementById("set-accounts"); if (n) n.scrollIntoView({ block: "start" }); }, 0);
     return out;
+  }
+
+  // the accounts: each one's name, colour, signature and state; the default; add, sign in again, remove
+  const COLORS = [["#1a73e8", "Blue"], ["#e8710a", "Orange"], ["#188038", "Green"], ["#9334e6", "Purple"], ["#d93025", "Red"],
+    ["#b06000", "Brown"], ["#12839a", "Teal"], ["#c5221f", "Crimson"]];
+  let removing = "";
+  async function acctPost(path, body, okText) {
+    try {
+      const got = await post(path, body);
+      S.setup = got.setup; S.accounts = got.setup.accounts || [];
+      if (okText) toast(okText);
+      drawBar(); drawNav(); showScreen(() => settingsScreen("keep"));
+      return got;
+    } catch (e) { toast(why(e)); return null; }
+  }
+  function accountsCard() {
+    const sample = S.setup && S.setup.provider === "sample";
+    const stWords = { connected: "Connected", connecting: "Connecting…", offline: "Offline", expired: "Signed out", error: "Can't reach Gmail" };
+    const rows = S.accounts.map((a) => {
+      const nameIn = el("input", { type: "text", class: "acct-name", value: a.label || "", placeholder: a.address || "Name", "aria-label": `Name for ${a.address}`, maxlength: "40" });
+      nameIn.addEventListener("change", () => acctPost("account/update", { account: a.key, name: nameIn.value }, "Saved."));
+      const sig = el("textarea", { class: "sig-box", "aria-label": `Signature for ${a.address}`, placeholder: `Signature for ${a.address}, added to what you send from it` }, a.signature || "");
+      sig.addEventListener("change", () => acctPost("account/update", { account: a.key, signature: sig.value }, "Signature saved."));
+      const swatches = el("div", { class: "swatches", role: "radiogroup", "aria-label": `Colour of ${shown(a)}` }, COLORS.map(([c, n]) =>
+        el("button", { type: "button", role: "radio", class: "swatch", style: `--c:${c}`, "aria-checked": String((a.color || "").toLowerCase() === c), "aria-label": n, title: n,
+          onclick: () => acctPost("account/update", { account: a.key, color: c }) })));
+      const status = el("span", { class: `conn ${a.status}`, title: a.error || "" }, el("span", { class: "dot" }), stWords[a.status] || a.status,
+        a.last_sync && a.status === "connected" ? ` · synced ${window.agKit.ago(a.last_sync)}` : "");
+      const confirm = removing === a.key ? el("div", { class: "acct-confirm", role: "alert" },
+        el("span", {}, `Remove ${a.address} from Mail? What Mail keeps of it here is deleted; nothing changes in Gmail.`),
+        el("button", { type: "button", class: "btn danger", onclick: async () => {
+          removing = "";
+          const got = await acctPost("account/remove", { account: a.key }, `Removed ${a.address}.`);
+          if (got && !(got.setup.accounts || []).length) { S.rows = []; showScreen(setupScreen); return; }
+          if (got) { if (S.scope === a.key) S.scope = "all"; await reload("accounts"); }
+        } }, "Remove"),
+        el("button", { type: "button", class: "btn quiet", onclick: () => { removing = ""; showScreen(() => settingsScreen("keep")); } }, "Cancel")) : "";
+      return el("div", { class: "acct-row", "data-account": a.key },
+        el("div", { class: "acct-top" }, acctDot(a, 12), el("div", { class: "acct-id" }, nameIn, el("div", { class: "acct-addr" }, a.address, " · ", status)),
+          many() ? el("button", { type: "button", role: "radio", class: "btn quiet def", "aria-checked": String(!!a.default), title: "New messages go from the default account",
+            onclick: () => { if (!a.default) acctPost("account/default", { account: a.key }, `${shown(a)} is the default now.`); } }, a.default ? "Default" : "Make default") : "",
+          !sample && (a.status === "expired") ? el("button", { type: "button", class: "btn primary", onclick: () => addAccount(a.key) }, "Sign in again") : "",
+          el("button", { type: "button", class: "btn quiet danger", "aria-label": `Remove ${a.address}`, onclick: () => { removing = a.key; showScreen(() => settingsScreen("keep")); } }, "Remove")),
+        swatches, sig, confirm);
+    });
+    const more = !sample || (S.setup.sample_more || []).length;
+    return el("div", { class: "card", id: "set-accounts" }, el("h3", {}, "Accounts"),
+      sample ? el("p", { class: "d", style: "color:var(--muted);font-size:12px" }, "Made-up accounts on the sample mailbox, for trying Mail.") : "",
+      ...rows,
+      el("div", { class: "acct-add" }, more ? el("button", { type: "button", class: "btn", onclick: () => addAccount() }, icon("plus", 13), sample ? "Add a sample account" : "Add an account") : "",
+        many() ? el("span", { class: "d", style: "color:var(--muted);font-size:12px" }, "New messages go from the account in view, else the default; replies from the account the mail came to.") : ""));
   }
 
   // ---------------------------------------------------------------- keys (only when not typing; others pass to the page)
@@ -1560,6 +1730,13 @@ pictures blocked until "Show images"). Links open through Galaxia (galaxia.ui.li
     const mod = e.metaKey || e.ctrlKey;
     if (mod && !e.shiftKey && !e.altKey && e.key.toLowerCase() === "k") { e.preventDefault(); if ($("palette").hidden) openPalette(); return; }
     if (mod && e.key === "Enter" && S.compose) { e.preventDefault(); sendCompose(); return; }
+    // Ctrl+1..9: an account; Ctrl+0: All inboxes (with two accounts or more; else the page's)
+    if (e.ctrlKey && !e.metaKey && !e.altKey && !e.shiftKey && /^Digit[0-9]$/.test(e.code) && many() && $("palette").hidden) {
+      const n = Number(e.code.slice(5));
+      const to = n === 0 ? "all" : (S.accounts[n - 1] || {}).key;
+      if (to) { e.preventDefault(); scopeTo(to); }
+      return;
+    }
     if (typing(e.target) || mod || e.altKey) return;
     if (!$("palette").hidden) return;
     if (e.key === "Escape") {
@@ -1604,7 +1781,7 @@ pictures blocked until "Show images"). Links open through Galaxia (galaxia.ui.li
   $("nav-btn").addEventListener("click", () => toggleNav());
   $("search-btn").querySelector(".sb-icon").append(icon("search", 14));
   $("search-btn").addEventListener("click", () => startSearch());
-  $("ask-btn").append(icon("spark"));
+  $("ask-btn").append(gx(20));
   $("ask-btn").addEventListener("click", () => ($("askpane").hidden ? openAsk() : closeAsk()));
   $("settings-btn").append(icon("gear"));
   $("settings-btn").addEventListener("click", () => (S.screen ? hideScreen() : showSettings()));
@@ -1616,10 +1793,18 @@ pictures blocked until "Show images"). Links open through Galaxia (galaxia.ui.li
     switch (x.kind) {
       case "status": {
         const was = S.setup && S.setup.status;
+        const had = S.accounts.map((a) => a.key).join(" ");
         S.setup = x.setup;
-        if (x.setup.status === "connected" && was !== "connected") { reload(); return; }
-        if (S.screen && (x.setup.status === "off" || x.setup.status === "expired" || x.setup.signing_in)) showScreen(setupScreen);
-        drawNav();
+        S.accounts = x.setup.accounts || [];
+        const now = S.accounts.map((a) => a.key).join(" ");
+        if (S.scope && S.scope !== "all" && !acct(S.scope)) S.scope = "all";
+        // an account added or removed, or the mail first reached: everything read again
+        if (had !== now || (x.setup.status === "connected" && was !== "connected")) { reload(S.screen && had !== now && now ? "accounts" : ""); return; }
+        if (S.screen === setupScreen && x.setup.signing_in) showScreen(setupScreen);
+        else if (!S.accounts.length && x.setup.provider !== "sample") showScreen(setupScreen);
+        else if (S.screen && x.setup.sign_error) showScreen(setupScreen);
+        drawBar(); drawNav();
+        if (S.compose) drawCompose();
         break;
       }
       case "synced": if (S.setup) S.setup.last_sync = x.at; drawNav(); break;
@@ -1666,9 +1851,9 @@ pictures blocked until "Show images"). Links open through Galaxia (galaxia.ui.li
         break;
       }
       case "settings": S.settings = x.settings; if (x.splits) S.splits = x.splits; drawBar(); drawList(); if (S.open) drawThread(); break;
-      case "labels": S.labels = x.labels || []; drawNav(); break;
+      case "labels": S.labels = x.labels || []; if (x.setup) { S.setup = x.setup; S.accounts = x.setup.accounts || S.accounts; } drawNav(); break;
       case "agents": S.attached = x.attached || []; break;
-      case "reset": S.rows = []; S.drafts.clear(); S.held = []; S.undos = []; closeThread(false); reload(); break;
+      case "reset": S.rows = []; S.drafts.clear(); S.held = []; S.undos = []; S.scope = ""; closeThread(false); reload(); break;
     }
     drawCompact();
   });
@@ -1700,12 +1885,15 @@ pictures blocked until "Show images"). Links open through Galaxia (galaxia.ui.li
   });
 
   // ---------------------------------------------------------------- start
-  async function reload() {
+  async function reload(then) {
     let got;
     try { got = await get("state"); } catch (e) { got = { setup: { status: "error", error: why(e) } }; }
     S.setup = got.setup || S.setup;
     S.settings = got.settings || S.settings;
     S.account = got.account || {};
+    S.accounts = got.accounts || (got.setup && got.setup.accounts) || [];
+    // what is in view: All inboxes with two accounts or more (unless one was picked), else the one account
+    if (!S.scope || (S.scope !== "all" && !acct(S.scope)) || !many()) S.scope = many() ? "all" : "";
     S.labels = got.labels || [];
     S.splits = got.splits || S.splits;
     S.counts = got.counts || S.counts;
@@ -1714,11 +1902,12 @@ pictures blocked until "Show images"). Links open through Galaxia (galaxia.ui.li
     S.held = got.held || [];
     S.searches = got.searches || [];
     S.triaging = new Set(got.triaging || []);
-    const st = S.setup.status;
     drawBar(); drawNav();
-    if (S.setup.provider !== "sample" && (st === "off" || (st === "expired" && !S.account.address))) { showScreen(setupScreen); return; }
+    if (S.setup.provider !== "sample" && !S.accounts.length) { showScreen(setupScreen); return; }
     if (!S.splits.some((s) => `split:${s.id}` === S.view) && isSplit(S.view)) S.view = "split:important";
+    if (S.view.startsWith("label:") && !labelOf(S.view).lb) S.view = "split:important";
     await go(S.view);
+    if (then === "accounts") showSettings("accounts");
     drawCompact();
   }
   await reload();

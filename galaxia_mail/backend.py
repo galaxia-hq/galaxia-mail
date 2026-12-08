@@ -356,6 +356,7 @@ class Mail:
         self._query_splits: Dict[str, set] = {}
         self._queue: List[str] = []                       # threads to sort, oldest ask first
         self._triaging: Dict[str, float] = {}             # threads in the batch out with the agent -> when asked
+        self._triage_tries: Dict[str, int] = {}           # how often each was asked (an unanswered batch: once more)
         self._triage_at = 0.0
         self._started_at = time.time()
         self._outbox: List[list] = []                     # messages to the agent its terminal couldn't take
@@ -2147,6 +2148,12 @@ class Mail:
 
     def _triage_due(self, now: float) -> None:
         settings = self._settings()
+        if self._triaging and now - min(self._triaging.values()) >= TRIAGE_STALE:
+            # (the agent never answered: its threads no longer shown as being sorted, and asked once more)
+            late = [t for t in self._triaging if self._triage_tries.get(t, 0) < 2]
+            self._triaging = {}
+            self._queue = late + [t for t in self._queue if t not in late]
+            self.tell_panels({"kind": "triaging", "threads": []})
         if not any(settings["ai"].get(f) for f in ("summaries", "labels", "replies")) or not self._queue:
             return
         if self._triaging and now - min(self._triaging.values()) < TRIAGE_STALE:
@@ -2167,6 +2174,8 @@ class Mail:
         self._triage_at = now
         if self._tell_agent(text, {"kind": "triage", "fields": {"count": len(batch)}}, key="triage"):
             self._triaging = {t["id"]: now for t in batch}
+            for t in batch:
+                self._triage_tries[t["id"]] = self._triage_tries.get(t["id"], 0) + 1
             self.tell_panels({"kind": "triaging", "threads": list(self._triaging)})
         else:
             self._queue = [t["id"] for t in batch] + self._queue

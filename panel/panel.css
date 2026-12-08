@@ -123,7 +123,7 @@ a { color: var(--md-link); }
 .row.unread .subj { color: var(--ink); font-weight: 600; }
 .row .snip { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; color: var(--muted); flex: 1 1 0; min-width: 40px; }
 .row .snip.ai { color: var(--ink-2); }
-.row .snip.ai::before { content: "✦ "; color: var(--ai); font-size: 11px; }
+.row .snip.ai .gx { display: inline-block; margin-right: 5px; vertical-align: -2px; }
 .row .end { display: flex; align-items: center; gap: 8px; color: var(--muted); font-size: 12px; font-variant-numeric: tabular-nums; }
 .row.unread .end .t { color: var(--ink); font-weight: 600; }
 .row .quick { display: none; gap: 2px; }
@@ -142,10 +142,10 @@ a { color: var(--md-link); }
 .chip.draft { color: var(--critical); background: transparent; padding: 0; }
 .chip.ai-d { background: var(--ai-wash); color: var(--ai); }
 .ic { color: var(--muted); }
+/* AI at work: a plain, muted pulse where its result will appear */
 .shimmer { display: inline-block; height: 10px; border-radius: 5px; width: 46%; vertical-align: middle;
-  background: linear-gradient(90deg, var(--wash) 0%, var(--ai-wash) 45%, var(--wash) 90%); background-size: 200% 100%;
-  animation: shimmer 1.6s ease-in-out infinite; }
-@keyframes shimmer { from { background-position: 120% 0; } to { background-position: -80% 0; } }
+  background: color-mix(in srgb, var(--ink) 9%, transparent); animation: pulse 1.5s ease-in-out infinite; }
+@keyframes pulse { 0%, 100% { opacity: .45; } 50% { opacity: 1; } }
 @media (prefers-reduced-motion: reduce) { .shimmer { animation: none; } }
 .ph { height: var(--row-h); display: flex; align-items: center; gap: 14px; padding: 0 18px 0 42px; }
 .ph i { display: block; height: 9px; border-radius: 5px; background: var(--wash); }
@@ -455,3 +455,46 @@ a { color: var(--md-link); }
   .t-actions .wide { display: none; }
 }
 @media (max-width: 1080px) { .side { display: none !important; } }
+
+/* -- Galaxia's mark, wherever AI is shown (its own colours, never recoloured or cropped) */
+.gx { display: inline-block; flex: none; vertical-align: middle; user-select: none; }
+.summary .gx, .agent-draft .hd .gx { margin-top: 1px; }
+.icon-btn.ai .gx { display: block; }
+
+/* -- accounts: All inboxes and each account in the folders, their colour dots, the From picker, settings */
+.adot { display: inline-block; flex: none; border-radius: 50%; background: var(--c, var(--muted)); }
+.row .acct-ic { display: inline-grid; place-items: center; width: 10px; }
+.accts { display: flex; flex-direction: column; gap: 1px; padding-bottom: 8px; margin-bottom: 8px; border-bottom: 1px solid var(--ring); }
+.nav-item.acct .adot { margin: 0 3.5px; }
+.nav-sub { display: flex; align-items: center; gap: 7px; font-size: 11.5px; color: var(--ink-2); padding: 8px 10px 3px; font-weight: 550; }
+.nav-foot button.conn { text-align: left; font-size: 11.5px; color: inherit; }
+.nav-foot button.conn:hover { color: var(--ink); }
+.chip.acct-chip { background: var(--wash); color: var(--ink-2); }
+.c-field.from { align-items: center; }
+.c-field.from .adot { margin-right: 2px; }
+.from-sel { flex: 1; min-width: 0; height: 28px; border: 0; background: transparent; font-size: 13.5px; padding: 0; outline: none; }
+.from-sel:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+.acct-row { display: flex; flex-direction: column; gap: 8px; padding: 12px 0 4px; border-top: 1px solid var(--ring); }
+.card h3 + .acct-row, .card .d + .acct-row { border-top: 0; padding-top: 2px; }
+.acct-top { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+.acct-id { flex: 1; min-width: 180px; display: flex; flex-direction: column; gap: 1px; }
+.acct-name { height: 28px; border-radius: 7px; border: 1px solid transparent; background: transparent; padding: 0 6px; margin-left: -7px;
+  font-weight: 600; width: min(260px, 100%); }
+.acct-name:hover, .acct-name:focus { border-color: var(--ring); background: var(--surface); outline: none; }
+.acct-name::placeholder { color: var(--ink); opacity: .85; }
+.acct-addr { font-size: 12px; color: var(--muted); display: flex; gap: 4px; align-items: center; flex-wrap: wrap; overflow-wrap: anywhere; }
+.acct-addr .conn { gap: 5px; }
+.swatches { display: flex; gap: 7px; padding-left: 22px; }
+.swatch { width: 18px; height: 18px; border-radius: 50%; background: var(--c); }
+.swatch[aria-checked="true"] { box-shadow: 0 0 0 2px var(--surface), 0 0 0 3.5px var(--ink-2); }
+.acct-row .sig-box { margin-left: 22px; width: calc(100% - 22px); min-height: 54px; }
+.acct-confirm { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-left: 22px; padding: 8px 10px; border-radius: 8px;
+  background: color-mix(in srgb, var(--critical) 9%, transparent); font-size: 12.5px; }
+.acct-confirm span { flex: 1 1 220px; }
+.btn.def[aria-checked="true"] { color: var(--accent); font-weight: 650; cursor: default; }
+.btn.quiet.danger { color: var(--critical); }
+.acct-add { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; padding-top: 6px; }
+.card h3.with-mark { display: flex; align-items: center; gap: 8px; }
+.other-client summary { cursor: pointer; color: var(--ink-2); font-size: 12.5px; }
+.other-client .drop { margin-top: 8px; }
+@media (max-width: 760px) { .swatches, .acct-row .sig-box, .acct-confirm { margin-left: 0; padding-left: 0; width: 100%; } }
