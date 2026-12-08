@@ -69,6 +69,9 @@ test("Settings: every switch and choice kept, VIPs, splits, Back and Esc", async
 });
 
 test("Palette: its keys and mouse, Ask AI from it, and every command it lists run once", async ({ page }) => {
+  // (some 50 commands, each run from the palette after the list is put back as it was: about 1 s each on CI's Linux
+  // runners, against 0.3 s on a Mac -- more than the 30 s a test has by default, which CI ran out of partway through)
+  test.setTimeout(120_000);
   const { panel } = await opened(page);
   const mod = await modKey(page);
   const pal = panel.locator("#palette");
