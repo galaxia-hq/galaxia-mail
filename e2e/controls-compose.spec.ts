@@ -222,3 +222,29 @@ test("Compose: an address typed and Send pressed straight away -- the address is
   const sent = (await appGet(panel, instance, "list?view=sent")).rows.find((r: { subject: string }) => r.subject === "Straight away");
   expect(sent).toBeTruthy();
 });
+
+test("Compose: focused as C, R, A or F opens it -- a key typed straight after is the box's, not a list key", async ({ page }) => {
+  // (its focus was left to a timer, which a busy page runs after keys already typed: "leo" typed after C opened the
+  // label picker, and Esc after R closed the thread instead of the reply. Here the key is sent and the focus read in
+  // one turn, as a page too busy for the timer has it.)
+  const { panel } = await opened(page);
+  const press = (key: string) => panel.locator("body").evaluate((_, k) => {
+    (document.activeElement || document.body).dispatchEvent(new KeyboardEvent("keydown", { key: k, bubbles: true, cancelable: true }));
+    const now = document.activeElement;
+    return now ? now.getAttribute("aria-label") || now.tagName : "";
+  }, key);
+  expect(await press("c")).toBe("To");
+  await page.keyboard.press("Escape");
+  await expect(panel.locator("#compose")).toBeHidden();
+  await panel.locator("#list .row", { hasText: "Q3 budget" }).click();
+  await expect(panel.locator(".reply-box")).toBeVisible();
+  const inline = panel.locator(".compose.inline");
+  for (const [key, mode] of [["r", "Reply"], ["a", "Reply all"], ["f", "Forward"]]) {
+    await panel.locator(".t-title h1").click();
+    expect(await press(key)).toBe("Message");
+    await expect(inline.locator(".c-head")).toHaveText(new RegExp(`^${mode}`));
+    await page.keyboard.press("Escape");
+    await expect(inline).toHaveCount(0);
+    await expect(panel.locator(".t-title h1")).toBeVisible();        // (the reply closed, its thread still open)
+  }
+});

@@ -1141,11 +1141,14 @@ pictures blocked until "Show images"). Links open through Galaxia (galaxia.ui.li
     drawCompose();
     if (inline) { $("compose").hidden = true; drawThread(); }
     else C.node.hidden = false;
-    if (!opts.quietOpen) setTimeout(() => {
+    // focused now, not at a later turn: a key typed straight after C (or R, A, F) is the box's, never a list key. (A
+    // focus left to a timer lost that race on a busy page, where keys come before timers: "leo" typed after C opened
+    // the label picker with "eo" in it, and Esc after R closed the thread instead of the reply.)
+    if (!opts.quietOpen) {
       if (mode === "new" && !C.to.length) C.node.querySelector(".c-field input").focus();
       else { editor.focus(); placeCaret(editor, mode === "forward" || mode === "new" ? "start" : "end"); }
       if (inline) C.node.scrollIntoView({ block: "nearest", behavior: "smooth" });
-    }, 0);
+    }
   }
   function placeCaret(node, where) {
     const r = document.createRange();
