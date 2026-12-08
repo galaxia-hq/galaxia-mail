@@ -31,6 +31,9 @@ const setup = { testMatch: /setup\.spec\.ts/ };
 export default defineConfig({
   testDir: "e2e",
   workers: 1, // one platform, one home
+  // on CI, an HTML report too (playwright-report/), uploaded with test-results/ (each failed test's trace) when a run
+  // fails: .github/workflows/tests.yml
+  reporter: process.env.CI ? [["dot"], ["html", { open: "never" }]] : "list",
   projects: [
     {
       name: "chromium",

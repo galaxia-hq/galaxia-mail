@@ -108,3 +108,6 @@ of the panel, where it is, what it does and which test covers it: `CONTROLS.md`.
 `.github/workflows/tests.yml` runs all of these on each pull request and push to `main`. Galaxia's repository is
 private, so CI checks it out with a deploy key: add a read-only deploy key to galaxia-hq/Galaxia, and its private key
 here as the Actions secret `GALAXIA_DEPLOY_KEY`. With the secret missing, a run says so in a notice and runs no tests.
+When the browser tests fail, the run keeps their traces and HTML report for 14 days as its artifact `playwright`:
+`gh run download <run id> -R galaxia-hq/galaxia-mail -n playwright`, then `pnpm exec playwright show-trace
+test-results/<test>/trace.zip` or `pnpm exec playwright show-report playwright-report`.
