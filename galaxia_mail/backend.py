@@ -57,6 +57,7 @@ from galaxia_mail.google_home import AutoSetup, ClientError, Shared, shown_id
 from galaxia_mail.providers import AuthExpired, HistoryGone, Offline, ProviderError, chosen
 from galaxia_mail.providers.base import NotFoundError
 from galaxia_mail.store import Store, shown_messages
+from galaxia_mail.quoting import QUOTED, automated, for_agent, quoted
 
 STREAM = "Mail"
 AGENT_NAME = "Mail"
@@ -76,6 +77,10 @@ TRIAGE_FIRST = 8.0
 TRIAGE_EVERY = 180.0
 TRIAGE_MOST = 25
 TRIAGE_STALE = 900.0
+TRIAGE_CHARS = 900             # characters of each of a thread's last 3 messages sent to be sorted (mail from people)
+TRIAGE_BULK = 300              # ... of the newest only, for automated mail
+VOICE_MOST, VOICE_CHARS = 3, (40, 900)   # the user's own messages shown as how they write: how many, how long
+WRITE_CHARS = 1500             # characters of each message quoted to Write with AI and a follow-up
 SEND_RETRY, SEND_TRIES = 60.0, 30
 FIRST_FILL = 100
 NOTIFY_FRESH = 1800.0          # seconds: mail older than this when the AI marks it important isn't notified
@@ -101,7 +106,14 @@ INVERSE = {"done": "inbox", "inbox": "done", "trash": "untrash", "untrash": "tra
 SYSTEM_SHOWN = {"INBOX": "Inbox", "SENT": "Sent", "DRAFT": "Drafts", "SPAM": "Spam", "TRASH": "Trash",
                 "STARRED": "Starred", "IMPORTANT": "Important", "UNREAD": "Unread"}
 DEFAULTS = {"ai": {f: True for f in AI_FEATURES}, "summary_in_list": True, "tell_agents": "important",
-            "undo_seconds": 10, "signature": "", "vips": [], "images": "ask", "splits": [], "notify": True}
+            "undo_seconds": 10, "signature": "", "vips": [], "images": "ask", "splits": [], "notify": True,
+            "sort_older": "off"}
+# ("sort_older": "Also sort older mail". The AI sorts new mail: mail newer than when it started on an account. This
+#  sorts the inbox of a period before that too, in the background, after new mail: OLDER.)
+OLDER = {"off": 0, "week": 7, "2weeks": 14, "month": 30, "all": -1}   # its periods, in days (-1: the whole inbox)
+OLDER_PAGE = 500               # thread ids listed per call, a period's inbox listed a page each tick
+OLDER_AHEAD = 50               # the older threads to sort kept fetched ahead of the batches ...
+OLDER_FETCH = 5                # ... at most this many fetched each tick
 # ("signature": the default account's, as a setting; each account has its own: account/update)
 
 
@@ -393,6 +405,9 @@ class Mail:
         self._queue: List[str] = []                       # threads to sort, oldest ask first
         self._triaging: Dict[str, float] = {}             # threads in the batch out with the agent -> when asked
         self._triage_tries: Dict[str, int] = {}           # how often each was asked (an unanswered batch: once more)
+        self._triage_upto: Dict[str, str] = {}            # each thread asked: the newest message the agent was shown
+        self._older_began = False                         # (sort_older looked at since this start)
+        self._older_left = 0                              # older threads still to sort (sort_older), as last counted
         self._triage_at = 0.0
         self._started_at = time.time()
         self._outbox: List[list] = []                     # messages to the agent its terminal couldn't take
@@ -1468,7 +1483,7 @@ class Mail:
                 "splits": self.splits(), "counts": self.counts(), "drafts": [self._shown(d) for d in
                                                                              self.store.drafts()],
                 "activity": self.store.activity(10), "held": self.store.holding("undo"),
-                "searches": self.store.searches(), "triaging": list(self._triaging)}
+                "searches": self.store.searches(), "triaging": list(self._triaging), "older": self.older_state()}
 
     def list_view(self, view: str, fresh: bool = False, most: int = 100, account=None) -> dict:
         """A list's rows: `split:<id>` (the inbox's split), a folder (FOLDERS), `label:<account>/<id>` (or
@@ -1935,7 +1950,7 @@ class Mail:
             return
         frm = m.get("from") or {}
         snippet = " ".join((m.get("text") or m.get("snippet") or "").split())[:300]
-        text = f"New mail{self._to_account(t)} from {mime.said(frm)}: \"{m.get('subject') or '(no subject)'}\" -- " \
+        text = f"New mail{self._to_account(t)} from {_who(frm)}: \"{m.get('subject') or '(no subject)'}\" -- " \
                f"{snippet}  [thread {t['id']}]"
         mine = self._agent_channel()
         for here in self.instances():
@@ -1984,6 +1999,7 @@ class Mail:
         for h in self.store.holding():
             if h["at"] <= now and h["id"] not in self._send_timers:
                 self._send_held(h["id"])
+        self._older_step()
         self._triage_due(now)
 
     def _wake_snooze(self, tid: str) -> None:
@@ -2420,14 +2436,39 @@ class Mail:
         pass
 
     def _queue_untriaged(self) -> None:
+        """New mail in the inbox not sorted up to its newest message, queued: threads whose newest message is newer
+        than when the AI started on their account (_since) -- older mail only if the user asks (sort_older) -- and
+        not one already queued or out with the agent (an account's first sync while a batch was out queued that
+        batch again: sorted twice)."""
         if not any(self._settings()["ai"].get(f) for f in ("summaries", "labels", "replies")):
             return
         ais = self.store.ais()
-        for t in self.store.threads_with("INBOX", without=("SPAM", "TRASH"), most=TRIAGE_MOST):
-            msgs = shown_messages(t)
-            upto = msgs[-1]["id"] if msgs else ""
-            if (ais.get(t["id"]) or {}).get("upto") != upto and t["id"] not in self._queue:
+        for t in self.store.threads_with("INBOX", without=("SPAM", "TRASH"), most=FIRST_FILL):
+            if t["id"] in self._queue or t["id"] in self._triaging:
+                continue
+            if _last(t) < self._since(t.get("account") or self.store.account_of(t["id"]) or ""):
+                continue
+            if not self._sorted(t, ais):
                 self._queue.append(t["id"])
+
+    def _since(self, key: str) -> float:
+        """When the AI started sorting account `key`'s mail: what's newer is new mail, sorted as it comes; what's
+        older, only if the user asks (sort_older). Kept from the first time it's asked -- the account's first sync,
+        or the first look after an update -- so the inbox there at sign-in isn't sorted. (A sample account: 0, its
+        made-up mail is all new to it.)"""
+        k = f"sort_since:{key}"
+        got = self.store.setting(k)
+        if got is None:
+            got = 0.0 if self.kind == "sample" else time.time()
+            self.store.set_setting(k, got)
+        return float(got)
+
+    def _sorted(self, t: dict, ais: Optional[Dict[str, dict]] = None) -> bool:
+        """Whether the AI has sorted `t` up to its newest message."""
+        msgs = shown_messages(t)
+        upto = msgs[-1]["id"] if msgs else ""
+        got = (ais.get(t["id"]) if ais is not None else self.store.ai(t["id"])) or {}
+        return bool(upto) and got.get("upto") == upto
 
     def _triage_due(self, now: float) -> None:
         settings = self._settings()
@@ -2437,7 +2478,8 @@ class Mail:
             self._triaging = {}
             self._queue = late + [t for t in self._queue if t not in late]
             self.tell_panels({"kind": "triaging", "threads": []})
-        if not any(settings["ai"].get(f) for f in ("summaries", "labels", "replies")) or not self._queue:
+        if not any(settings["ai"].get(f) for f in ("summaries", "labels", "replies")) or \
+                not (self._queue or self._older_left > 0):
             return
         if self._triaging and now - min(self._triaging.values()) < TRIAGE_STALE:
             return
@@ -2446,11 +2488,14 @@ class Mail:
         if not self._triage_at and now - self._started_at < self.triage_first:
             return
         batch = []
+        ais = self.store.ais()
         while self._queue and len(batch) < TRIAGE_MOST:
             tid = self._queue.pop(0)
             t = self.store.thread(tid)
-            if t is not None and "INBOX" in _labels(t):
-                batch.append(t)
+            if t is not None and "INBOX" in _labels(t) and not self._sorted(t, ais):
+                batch.append(t)                           # (one sorted since it was queued isn't asked again)
+        if len(batch) < TRIAGE_MOST and self._older_left > 0:
+            batch += self._older_batch(TRIAGE_MOST - len(batch), ais, {t["id"] for t in batch})   # (after new mail)
         if not batch:
             return
         text = self._triage_message(batch)
@@ -2459,9 +2504,186 @@ class Mail:
             self._triaging = {t["id"]: now for t in batch}
             for t in batch:
                 self._triage_tries[t["id"]] = self._triage_tries.get(t["id"], 0) + 1
+                msgs = shown_messages(t)
+                self._triage_upto[t["id"]] = msgs[-1]["id"] if msgs else ""
             self.tell_panels({"kind": "triaging", "threads": list(self._triaging)})
         else:
             self._queue = [t["id"] for t in batch] + self._queue
+
+    # -- "Also sort older mail" (sort_older): a period's inbox listed (a page a tick), its unsorted threads fetched
+    #    ahead (a few a tick), and sorted in the usual batches after new mail, newest first. Kept across restarts
+    #    (the "older" setting: the period, the threads listed); a listing a restart cut short starts again.
+
+    def _older(self) -> dict:
+        got = self.store.setting("older") or {}
+        return {"period": got.get("period") or "off", "listed": bool(got.get("listed")),
+                "items": [list(x) for x in got.get("items") or []], "lists": got.get("lists") or {},
+                "pages": got.get("pages") or {}, "from": int(got.get("from") or 0)}
+
+    def _older_reset(self, period: str, tell: bool = True) -> None:
+        """The older mail to sort, made again for `period` (off: none): listed from the start. What's sorted
+        already stays sorted, and isn't asked again."""
+        with self._lock:
+            self.store.set_setting("older", {"period": period, "listed": period == "off", "items": [], "lists": {},
+                                             "pages": {}, "from": 0})
+            self._older_left = 0
+        if tell:
+            self.tell_panels({"kind": "older", "older": self.older_state()})
+
+    def _older_step(self) -> None:
+        """One tick's work on the older mail: a page of its listing, or a few of its threads fetched ahead."""
+        if not self._older_began:
+            self._older_began = True
+            for key in self.accounts:
+                self._since(key)
+            self._queue_untriaged()                       # (new mail a restart left unsorted)
+            st = self._older()
+            if st["period"] != self._settings()["sort_older"] or not st["listed"]:
+                self._older_reset(self._settings()["sort_older"], tell=False)
+            self._older_count()
+        if not any(self._settings()["ai"].get(f) for f in ("summaries", "labels", "replies")):
+            return
+        st = self._older()
+        if st["period"] == "off":
+            return
+        if not st["listed"]:
+            self._older_list(st)
+        else:
+            self._older_fetch(st)
+
+    def _older_list(self, st: dict) -> None:
+        """A page of each account's inbox of the period (newest first); all listed: the threads to sort, the
+        accounts' taken in turn."""
+        days = OLDER[st["period"]]
+        query = f"newer_than:{days}d" if days > 0 else ""
+        for a in self._connected():
+            page = st["pages"].get(a.key, "")
+            if page is None:
+                continue                                  # (this account listed)
+            try:
+                got, nxt = a.provider.list_threads(query, ["INBOX"], OLDER_PAGE, page=page)
+            except ProviderError as exc:
+                self._fail(a, exc)
+                return
+            with self._lock:
+                cur = self._older()
+                if cur["period"] != st["period"] or cur["listed"] or cur["pages"].get(a.key, "") != page:
+                    return                                # (the period changed meanwhile)
+                cur["lists"].setdefault(a.key, []).extend(tid for tid, _ in got)
+                cur["pages"][a.key] = nxt or None
+                self.store.set_setting("older", cur)
+                st = cur
+        if any(st["pages"].get(a.key, "") is not None for a in self._connected()):
+            return                                        # (more pages: the next tick)
+        lists = [[(tid, key) for tid in tids] for key, tids in st["lists"].items()]
+        items, seen = [], set()
+        for i in range(max((len(x) for x in lists), default=0)):   # (the accounts' newest first, taken in turn)
+            for x in lists:
+                if i < len(x) and x[i][0] not in seen:
+                    seen.add(x[i][0])
+                    items.append(list(x[i]))
+        with self._lock:
+            if self._older()["period"] != st["period"]:
+                return
+            st.update(listed=True, items=items, lists={}, pages={}, **{"from": 0})
+            self.store.set_setting("older", st)
+        self._older_count(tell=True)
+
+    def _older_fetch(self, st: dict) -> None:
+        """The next older threads to sort, fetched where they aren't kept: OLDER_FETCH at most, OLDER_AHEAD ahead."""
+        ais, ahead, fetched, gone = self.store.ais(), 0, 0, []
+        for tid, key in st["items"][st["from"]:]:
+            if ahead >= OLDER_AHEAD or fetched >= OLDER_FETCH:
+                break
+            t = self.store.thread(tid)
+            if t is not None:
+                if "INBOX" in _labels(t) and not self._sorted(t, ais):
+                    ahead += 1
+                continue
+            a = self.accounts.get(key)
+            if a is None or a.provider is None:
+                continue
+            try:
+                if not self._refetch(a, tid, live=False):
+                    gone.append(tid)
+            except ProviderError as exc:
+                self._fail(a, exc)
+                break
+            fetched += 1
+            ahead += 1
+        if gone:
+            with self._lock:
+                st = self._older()
+                st["items"] = [x for x in st["items"] if x[0] not in gone]
+                self.store.set_setting("older", st)
+            self._older_count(tell=True)
+
+    def _older_batch(self, most: int, ais: Dict[str, dict], taken: set) -> List[dict]:
+        """Up to `most` older threads to sort, newest first: kept already, in the inbox, not sorted, not queued or
+        out with the agent. Those no longer in the inbox leave the list; the sorted ones at its head are skipped from
+        then on."""
+        with self._lock:
+            out, dropped = self._older_take(most, ais, taken)
+        if dropped:
+            self._older_count(tell=True)                  # (fewer to sort: how far it is, said again)
+        return out
+
+    def _older_take(self, most: int, ais: Dict[str, dict], taken: set) -> Tuple[List[dict], bool]:
+        st = self._older()
+        out: List[dict] = []
+        gone: List[str] = []
+        head = True
+        for i in range(st["from"], len(st["items"])):
+            if len(out) >= most:
+                break
+            tid = st["items"][i][0]
+            if tid in taken or tid in self._triaging or tid in self._queue:
+                head = False
+                continue
+            t = self.store.thread(tid)
+            if t is None:
+                head = False                              # (not fetched yet: _older_fetch)
+                continue
+            if "INBOX" not in _labels(t):
+                gone.append(tid)
+            elif self._sorted(t, ais):
+                if head:
+                    st["from"] = i + 1
+            else:
+                out.append(t)
+                head = False
+        if gone:
+            st["items"] = [x for x in st["items"] if x[0] not in gone]
+            st["from"] = min(st["from"], len(st["items"]))
+        self.store.set_setting("older", st)
+        return out, bool(gone)
+
+    def _older_count(self, tell: bool = False) -> dict:
+        """How far the older mail is: {total, done} (each listed thread sorted up to its newest message, or sorted
+        and not kept to say otherwise), and _older_left."""
+        st, ais = self._older(), self.store.ais()
+        done = 0
+        for tid, _ in st["items"]:
+            if tid in ais:
+                t = self.store.thread(tid)
+                done += t is None or self._sorted(t, ais)
+        self._older_left = len(st["items"]) - done if st["listed"] and st["period"] != "off" else 0
+        got = {"total": len(st["items"]), "done": done}
+        if tell:
+            self.tell_panels({"kind": "older", "older": self.older_state(got)})
+        return got
+
+    def older_state(self, counted: Optional[dict] = None) -> dict:
+        """What the panel says of the older mail: {period, listing, total, done, requests} (requests: the AI's, one
+        per TRIAGE_MOST threads left)."""
+        st = self._older()
+        if counted is None and st["listed"] and not self._older_began:
+            counted = self._older_count()
+        c = counted or ({"total": len(st["items"]), "done": len(st["items"]) - self._older_left} if st["listed"]
+                        else {"total": 0, "done": 0})
+        left = max(0, c["total"] - c["done"])
+        return {"period": st["period"], "listing": not st["listed"], "total": c["total"], "done": c["done"],
+                "requests": -(-left // TRIAGE_MOST)}
 
     def _triage_message(self, batch: List[dict]) -> str:
         s = self._settings()
@@ -2490,17 +2712,17 @@ class Mail:
         if "replies" in want:
             parts.append("- replies: for a thread that needs a reply, 2 or 3 short replies in the user's voice (each "
                          "under 140 characters, ready to send, different in intent: yes / no / later). Otherwise none.")
-        parts += ["", "The threads (newest message last; quoted text left out):", ""]
+        parts += ["", "The threads (newest message last; quoted text left out, links cut to their address; automated "
+                  "mail only its newest message, shortened). " + QUOTED, ""]
         mine = self._mine()
         for t in batch:
             msgs = shown_messages(t)
             acct = f" (account {self._me(t.get('account') or '')})" if self.many() else ""
-            parts.append(f"### thread {t['id']}{acct}: {msgs[0].get('subject') if msgs else ''}")
-            for m in msgs[-3:]:
-                frm = m.get("from") or {}
-                who = "the user" if frm.get("address", "").lower() in mine else mime.said(frm)
-                body = _unquoted(m.get("text") or "")[:900]
-                parts.append(f"From {who}, {_when(m.get('date'))}:\n{body}")
+            bulk = automated(t, mine)
+            parts.append(f"### thread {t['id']}{acct}: {_line(msgs[0].get('subject') if msgs else '')}" +
+                         ("  [automated]" if bulk else ""))
+            for m in msgs[-1:] if bulk else msgs[-3:]:
+                parts.append(self._quote(m, TRIAGE_BULK if bulk else TRIAGE_CHARS, mine, bulk))
             parts.append("")
         parts.append("Then call mail_triage once, with every thread above: its id and " + ", ".join(want) +
                      ". Don't read or change anything else. Then say in a sentence how many you sorted.")
@@ -2528,9 +2750,14 @@ class Mail:
             replies = [" ".join(str(r).split())[:300] for r in it.get("replies") or [] if str(r).strip()][:3]
             msgs = shown_messages(t)
             was = self.store.ai(tid) or {}
+            last = msgs[-1]["id"] if msgs else ""
+            asked = self._triage_upto.pop(tid, "")
+            upto = asked if asked and any(m["id"] == asked for m in msgs) else last
             self.store.put_ai(tid, split=split or None, marks=marks, summary=summary or None, replies=replies,
-                              upto=msgs[-1]["id"] if msgs else "")
+                              upto=upto)                  # (mail newer than what it was shown: still to sort)
             self._triaging.pop(tid, None)
+            if upto == last and tid in self._queue:
+                self._queue.remove(tid)                   # (sorted: not asked again)
             done.append(tid)
             if settings["ai"].get("labels") and split == "important" and was.get("split") != "important" and msgs:
                 last = msgs[-1]
@@ -2541,25 +2768,61 @@ class Mail:
                     self._tell_new(t, last)
         if unknown and not done:
             raise Invalid(f"mail_triage: no thread {', '.join(unknown)}")
+        if self._older()["period"] != "off":
+            self._older_count(tell=True)
         self.tell_panels({"kind": "threads", "rows": self.rows(self.store.threads(done)), "counts": self.counts(),
                           "triaged": done})
         return f"Sorted {len(done)} thread{'s' if len(done) != 1 else ''}." + \
             (f" Not found: {', '.join(unknown)}." if unknown else "")
 
-    def _voice(self, key: str = "") -> str:
+    def _quote(self, m: dict, most: int, mine: Optional[set] = None, bulk: bool = False) -> str:
+        """One message as a prompt quotes it: who and when, then its own words (for_agent: no quoted reply, links
+        cut to their address, no invisible characters, signature or menus; at most `most` characters) between <email>
+        and </email>. `bulk`: automated mail, its boilerplate out too."""
+        mine = self._mine() if mine is None else mine
+        frm = m.get("from") or {}
+        who = "the user" if frm.get("address", "").lower() in mine else _who(frm)
+        body = for_agent(_unquoted(m.get("text") or ""), most, bulk=bulk)
+        return f"From {who}, {_when(m.get('date'))}:\n" + quoted(body)
+
+    def _voice(self, key: str = "", skip: str = "", to: Iterable[str] = ()) -> str:
         """A few of the user's own messages (from account `key`, if it has some), for the agent to write as they
-        do."""
-        mine, out = self._mine(), []
-        threads = self.store.threads_with("SENT", most=20, account=key or None) if key else []
-        for t in threads or self.store.threads_with("SENT", most=20):
-            for m in shown_messages(t):
-                if (m.get("from") or {}).get("address", "").lower() in mine:
-                    body = _unquoted(m.get("text") or "").strip()
-                    if 40 < len(body) < 900:
-                        out.append(body)
-            if len(out) >= 3:
+        do: at most VOICE_MOST, each VOICE_CHARS long, those to the same people (`to`) first -- never one of thread
+        `skip`, the one being answered, which the agent is shown already."""
+        mine = self._mine()
+        want = {str(a).lower() for a in to} - mine
+        threads = self.store.threads_with("SENT", most=40, account=key or None) if key else []
+        same: List[str] = []
+        other: List[str] = []
+        for t in threads or self.store.threads_with("SENT", most=40):
+            if skip and t["id"] == skip:
+                continue
+            for m in reversed(shown_messages(t)):
+                if (m.get("from") or {}).get("address", "").lower() not in mine:
+                    continue
+                body = for_agent(_unquoted(m.get("text") or ""), menus=False)
+                if not VOICE_CHARS[0] < len(body) < VOICE_CHARS[1] or body in same or body in other:
+                    continue
+                them = {p.get("address", "").lower() for p in (m.get("to") or []) + (m.get("cc") or [])}
+                (same if want and want & them else other).append(body)
+            if len(same) >= VOICE_MOST:
                 break
-        return "\n---\n".join(out[:3])
+        return "\n".join(quoted(b) for b in (same + other)[:VOICE_MOST])
+
+    def _own_name(self, a: Account, address: str) -> str:
+        """The user's own name on their mail from `address` (one of account `a`'s): its send-as display name, else
+        the name on their sent mail from it, else the account's (Google's) -- never the label they gave the account."""
+        address = (address or "").lower()
+        got = next((x.get("name") for x in a.send_as if (x.get("address") or "").lower() == address and x.get("name")),
+                   "")
+        if got:
+            return got
+        for t in self.store.threads_with("SENT", most=20, account=a.key):
+            for m in shown_messages(t):
+                frm = m.get("from") or {}
+                if (frm.get("address") or "").lower() == address and frm.get("name"):
+                    return frm["name"]
+        return self.meta(a.key).get("name") or ""
 
     def ask_write(self, instance: Optional[Instance], ask: dict) -> dict:
         if not self._settings()["ai"].get("write"):
@@ -2585,20 +2848,20 @@ class Mail:
         what = instruction or change
         try:
             a, sender = self._sender(compose)
-            frm = f", from their address {sender['address']}" if self.many() or len(a.send_as) > 1 else ""
-            key = a.key
+            key, address = a.key, sender["address"]
+            name = self._own_name(a, address)
+            user = f"The user is {name}, writing from {address}." if name else f"The user writes from {address}."
         except GalaxiaError:
-            frm, key = "", ""
-        parts = [f"(Mail · write: {what[:80]})", "",
-                 f"Write an email for the user ({self.account.get('name') or self._me()}{frm}), in their voice."]
+            key, user = "", ""
+        parts = [f"(Mail · write: {what[:80]})", "", f"Write an email in the user's voice. {user}".rstrip()]
         tid = str(compose.get("thread") or "")
         t = self.store.thread(tid) if tid else None
+        mine = self._mine()
         if t is not None:
-            parts += ["", "It answers this thread (newest last):"]
+            parts += ["", "It answers this thread (newest last). " + QUOTED]
             for m in shown_messages(t)[-4:]:
-                parts.append(f"From {mime.said(m.get('from') or {})}, {_when(m.get('date'))}:\n"
-                             f"{_unquoted(m.get('text') or '')[:1500]}")
-        to = ", ".join(mime.said(p) for p in mime.addresses(compose.get("to")))
+                parts.append(self._quote(m, WRITE_CHARS, mine))
+        to = ", ".join(_who(p) for p in mime.addresses(compose.get("to")))
         if to:
             parts.append(f"\nTo: {to}")
         if compose.get("subject"):
@@ -2614,9 +2877,13 @@ class Mail:
             parts += ["", f"What the user wants to say: {instruction}"]
             if draft:
                 parts += ["What they've written so far (keep what fits):", draft]
-        voice = self._voice(key)
+        them = [p["address"] for p in mime.addresses(compose.get("to")) + mime.addresses(compose.get("cc"))]
+        if not them and t is not None:
+            them = [(m.get("from") or {}).get("address", "") for m in shown_messages(t)]
+        voice = self._voice(key, skip=tid, to=them)
         if voice:
-            parts += ["", "How the user writes (a few of their sent messages):", voice]
+            parts += [""] + ([] if t is not None else [QUOTED]) + \
+                ["How the user writes (a few of their sent messages):", voice]
         parts += ["", f"Call mail_write once with request \"{rid}\" and the email's body as `text` (plain text, with "
                   "a greeting and sign-off as the user would, no subject line, no signature block: Mail adds it). "
                   "Don't send or draft anything else. Then say \"Written.\""]
@@ -2675,14 +2942,16 @@ class Mail:
             return
         msgs = shown_messages(t)
         last = msgs[-1] if msgs else {}
-        subject = (msgs[0].get("subject") if msgs else "") or "(no subject)"
+        subject = _line((msgs[0].get("subject") if msgs else "") or "(no subject)")
         acct = f" (their account {self._me(t.get('account') or '')})" if self.many() else ""
-        text = (f"(Mail · follow-up: {subject[:80]})\n\nThe user wrote in thread {tid}{acct} and no one has replied in "
-                f"{_days(r['days'])}. Their last message, to {', '.join(mime.said(p) for p in last.get('to') or [])}:"
-                f"\n{_unquoted(last.get('text') or '')[:1500]}\n\nDraft a short, friendly follow-up in the user's "
-                f"voice with mail_draft (kind \"reply\", thread \"{tid}\"). It waits for the user to send. Don't send "
-                "or change anything else.")
-        voice = self._voice(t.get("account") or "")
+        to = last.get("to") or []
+        text = (f"(Mail · follow-up: {subject[:80]})\n\nThe user wrote in thread {tid}{acct} and no one has replied "
+                f"in {_days(r['days'])}. {QUOTED}\n\nTheir last message, to "
+                f"{', '.join(_who(p) for p in to)}:\n"
+                f"{quoted(for_agent(_unquoted(last.get('text') or ''), WRITE_CHARS, menus=False))}\n\n"
+                f"Draft a short, friendly follow-up in the user's voice with mail_draft (kind \"reply\", thread "
+                f"\"{tid}\"). It waits for the user to send. Don't send or change anything else.")
+        voice = self._voice(t.get("account") or "", skip=tid, to=[p.get("address", "") for p in to])
         if voice:
             text += "\n\nHow the user writes (a few of their sent messages):\n" + voice
         self._tell_agent(text, {"kind": "followup", "fields": {"subject": subject[:80]}}, key=f"followup:{tid}")
@@ -3066,6 +3335,11 @@ class Mail:
             if ask["tell_agents"] not in TELL:
                 raise Invalid(f"tell_agents: one of {', '.join(TELL)}")
             s["tell_agents"] = ask["tell_agents"]
+        if "sort_older" in ask:
+            if ask["sort_older"] not in OLDER:
+                raise Invalid(f"sort_older: one of {', '.join(OLDER)}")
+            older = ask["sort_older"] != s["sort_older"]
+            s["sort_older"] = ask["sort_older"]
         if "undo_seconds" in ask:
             if ask["undo_seconds"] not in UNDO_CHOICES:
                 raise Invalid(f"undo_seconds: one of {', '.join(map(str, UNDO_CHOICES))}")
@@ -3107,6 +3381,8 @@ class Mail:
                 splits.append({"id": sid, "name": name[:30], "kind": kind, "value": value[:300]})
             s["splits"] = splits
         self.store.set_setting("settings", s)
+        if "sort_older" in ask and older:
+            self._older_reset(s["sort_older"])            # (listed again for the new period; what's sorted stays)
         if "splits" in ask:
             try:
                 with self._sync_lock:
@@ -3143,6 +3419,8 @@ class Mail:
                     t.cancel()
                 self._send_timers.clear()
                 self._queue, self._triaging, self._triage_at = [], {}, 0.0
+                self._triage_upto = {}
+                self._older_began, self._older_left = False, 0
                 for a in self.accounts.values():
                     if a.provider is not None:
                         if hasattr(a.provider, "forget"):
@@ -3179,20 +3457,46 @@ def _last(t: dict) -> float:
     return max((m.get("date") or 0 for m in shown_messages(t) or t.get("messages") or []), default=0)
 
 
+ATTRIBUTION = re.compile(r"(?i)^(?:on\b.{4,300}\bwrote|le\b.{4,300}\ba écrit|am\b.{4,300}\bschrieb|"
+                         r"el\b.{4,300}\bescribió)\s*:$")
+
+
 def _unquoted(text: str) -> str:
-    """A message's own words: quoted lines (> ...) and the "On ... wrote:" before them left out."""
-    lines = (text or "").splitlines()
-    out = []
-    for i, ln in enumerate(lines):
+    """A message's own words: quoted lines (> ...) and the "On ... wrote:" before them left out -- on one line, or
+    wrapped over two or three ("On Tue, Dec 1, 2026 at 10:02 AM Name <" / "name@example.com> wrote:")."""
+    out: List[str] = []
+    for ln in (text or "").splitlines():
         if ln.lstrip().startswith(">"):
-            continue
-        if re.match(r"^On .{4,200}wrote:\s*$", ln.strip()) and any(x.lstrip().startswith(">") for x in lines[i + 1:i + 3]):
-            continue
-        if ln.strip() == "---------- Forwarded message ---------":
-            out.append(ln)
+            _drop_attribution(out)
             continue
         out.append(ln)
     return re.sub(r"\n{3,}", "\n\n", "\n".join(out)).strip()
+
+
+def _drop_attribution(out: List[str]) -> None:
+    """The "On <when>, <who> wrote:" that `out` ends with (blank lines after it aside), taken out: quoted text
+    follows it."""
+    end = len(out)
+    while end and not out[end - 1].strip():
+        end -= 1
+    for n in (1, 2, 3):
+        if end - n < 0:
+            return
+        if ATTRIBUTION.match(" ".join(x.strip() for x in out[end - n:end])):
+            del out[end - n:]
+            return
+
+
+def _line(text: str) -> str:
+    """Text for one line of a prompt (a subject, a name): its whitespace, newlines too, made single spaces."""
+    return " ".join(str(text or "").split())
+
+
+def _who(p: Dict[str, str]) -> str:
+    """A person for a prompt: "Tomás Rivera <tomas@example.com>" (mime.said is a header's: a name that isn't ASCII
+    comes out encoded there, "=?utf-8?q?Tom=C3=A1s...")."""
+    name, address = _line((p or {}).get("name")), (p or {}).get("address") or ""
+    return f"{name} <{address}>" if name else address
 
 
 def _when(ts) -> str:

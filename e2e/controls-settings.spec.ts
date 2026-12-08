@@ -1,5 +1,6 @@
 // Every control of the settings, the command palette (Cmd/Ctrl+K), search and Ask AI, and the minimized form: each AI
-// switch, the summaries-in-the-list switch, undo send, telling agents, pictures, notifications, VIPs added and removed,
+// switch, "Also sort older mail" (a period, its progress as the AI sorts, Off), the summaries-in-the-list switch, undo
+// send, telling agents, pictures, notifications, VIPs added and removed,
 // a split added and removed, Back and Esc; the palette's keys, its mouse, its "Ask AI" line and every command it lists
 // run once; search with its recent searches, Esc and Down; Ask AI's button, its suggestions, an answer with its sources
 // (the app's agent answering with its tool), its close; and Mail minimized to its small form and back.
@@ -66,6 +67,31 @@ test("Settings: every switch and choice kept, VIPs, splits, Back and Esc", async
   await page.keyboard.press("Escape");
   await expect(scr).toBeHidden();
   await expect(panel.locator("#list")).toBeVisible();
+});
+
+test("Settings: Also sort older mail -- a period, how far it is as the AI sorts, Off", async ({ page }) => {
+  test.setTimeout(60_000); // (the period's inbox is listed on the backend's tick, every 5 s)
+  const { panel, instance } = await opened(page);
+  await panel.locator("#settings-btn").click();
+  const scr = panel.locator("#screen");
+  const older = scr.getByLabel("Also sort older mail");
+  const line = scr.locator("#older-progress");
+  await expect(older).toHaveValue("off");
+  await expect(line).toBeHidden();
+  await expect(scr.getByText("one AI request per 25 conversations")).toBeVisible();
+  await older.selectOption("2weeks");
+  await expect.poll(async () => (await appGet(panel, instance, "state")).settings.sort_older).toBe("2weeks");
+  // listed a page a tick (each account), then how far it is: none sorted yet (the agent's asks are held here)
+  await expect(line).toHaveText(/^Sorting older mail: 0 of (\d+) · about \d+ AI requests? to go$/, { timeout: 30_000 });
+  const total = Number((await line.textContent())!.match(/of (\d+)/)![1]);
+  expect(total).toBeGreaterThan(1);
+  // the AI sorts one (its tool, as the agent calls it): one more done
+  await tool(page, instance, "triage", { threads: [{ id: "t-budget", split: "important" }] });
+  await expect(line).toHaveText(new RegExp(`^Sorting older mail: 1 of ${total} `));
+  // Off: stopped, nothing said
+  await older.selectOption("off");
+  await expect(line).toBeHidden();
+  expect((await appGet(panel, instance, "state")).older).toMatchObject({ period: "off", total: 0 });
 });
 
 test("Palette: its keys and mouse, Ask AI from it, and every command it lists run once", async ({ page }) => {

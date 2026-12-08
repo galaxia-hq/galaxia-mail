@@ -141,6 +141,7 @@ with several accounts, or to fix a control that couldn't work).
 | Accounts: Add an account / Add a sample account | Google's sign-in (the client kept) / a made-up account | acc, setup | new |
 | Splits: name, takes mail by, which mail, Add; Remove | A split of one's own | set | works |
 | AI: Sort, Summaries, Instant replies, Write with AI, Ask AI, Follow-up drafts | On or off, kept; off: its results and buttons gone | set, cmp | works |
+| AI: Also sort older mail (Off, Last week, Last 2 weeks, Last month, Everything in the inbox) | The AI sorts new mail only; this sorts that period of the inbox too, in the background, after new mail. Under it: one AI request per 25 conversations, and how far it is ("Sorting older mail: 75 of 400 · about 13 AI requests to go"). Off stops it | set, Python (test_older) | new |
 | Summaries in the list | On or off | set | works |
 | Undo send, Tell agents about new mail, Pictures | Kept | set | works |
 | Notifications | On or off | set | works |

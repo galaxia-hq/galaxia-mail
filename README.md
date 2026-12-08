@@ -15,8 +15,10 @@ JavaScript, HTML and CSS).
   a From picker: a reply goes from the account (and the address) the mail came to, a new message from the account in
   view or the default one.
 - **Split inbox:** Important, Other, News and Notifications, plus splits of your own (by sender, domain or a Gmail
-  search). The AI sorts new mail into them; with AI sorting off, Gmail's categories decide. Folders and your Gmail
-  labels are on the left.
+  search). The AI sorts new mail into them: mail that arrives after an account is connected. To have it sort what was
+  already there, Settings → AI → "Also sort older mail" (the last week, 2 weeks, month, or the whole inbox; one AI
+  request per 25 conversations, in the background, after new mail). Mail the AI hasn't sorted, or all of it with AI
+  sorting off, goes where Gmail's categories put it. Folders and your Gmail labels are on the left.
 - **Keys:** `j`/`k` move, `Enter` opens, `Esc` goes back, `e` done, `Shift+E` not done, `h` snooze, `s` star, `u`
   unread, `l` label, `v` move, `#` trash, `z` undo, `/` search, `c` compose, `r` reply, `a` reply all, `f` forward, `x`
   select, `Tab` next split, `?` Ask AI, `⌘K` every command.
