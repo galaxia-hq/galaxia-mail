@@ -35,7 +35,9 @@ Its panel's requests, each a route (the panel's galaxia.request): GET state, lis
 attachment, searches, setup; POST act, view, send, unsend, upload, draft/save, draft/delete, draft/settle, ai/write,
 ai/ask, settings, images, connect (an account added, or signed in again), disconnect (every account), account/remove,
 account/update, account/default, notified, undo_agent, scheduled/cancel, label/create, sync, sample/deliver and
-sample/reset (the sample provider only). What the panels are told: {kind: status | threads | new | draft | held |
+sample/reset (the sample provider only); google/use_found (a client file found in the downloads, kept, then
+signed in with), google/auto, google/auto/cancel, google/auto/answer, google/auto/dismiss ("Set it up for me": the
+app's agent making the client in the Browser). What the panels are told: {kind: status | threads | new | draft | held |
 sent | written | answer | activity | settings | triaging | counts | labels | accounts}."""
 
 import json
@@ -51,6 +53,7 @@ from galaxia_app import Busy, Caller, GalaxiaError, Here, Instance, Invalid, Not
 
 from galaxia_mail import mime
 from galaxia_mail.clean import clean
+from galaxia_mail.google_home import AutoSetup, ClientError, Shared, shown_id
 from galaxia_mail.providers import AuthExpired, HistoryGone, Offline, ProviderError, chosen
 from galaxia_mail.providers.base import NotFoundError
 from galaxia_mail.store import Store, shown_messages
@@ -59,7 +62,11 @@ STREAM = "Mail"
 AGENT_NAME = "Mail"
 AGENT_ENV = "GALAXIA_MAIL_AGENT"          # "off": the app's own agent never started, the AI off; "hold": its messages
                                           # kept, not sent (its tests answer them with its tools)
-CREDENTIALS = "credentials.json"
+CREDENTIALS = "credentials.json"           # what Mail kept itself before the shared sign-in (google_home.py):
+MOVED = "credentials.moved.json"           # moved into <home>/google on the first start, kept here under this name
+SHARED_EVERY = 2.0                         # seconds between looks at the shared folder (another app's sign-in)
+FOUND_EVERY = 5.0                          # ... and, with no client yet, at the downloads (a client file)
+APP_NAMES = {"mail": "Mail", "calendar": "Calendar"}
 VIEW_SETTLE = 2.0
 SYNC_EVERY = 30.0
 RETRY_EVERY = 60.0             # seconds: an account offline, signed out or failing is tried again at most this often
@@ -161,6 +168,10 @@ def setup(galaxia, provider=None) -> "Mail":
     def answer_tool(here, args, caller):
         app.used(caller)
         return app.tool(lambda: app.answer_tool(args))
+
+    @galaxia.tools.handle("setup")
+    def setup_tool(here, args, caller):
+        return app.tool(lambda: app.setup_tool(args))
 
     # -- its panel's requests (module doc)
 
@@ -265,6 +276,29 @@ def setup(galaxia, provider=None) -> "Mail":
     def disconnect_route(here, body):
         return {"setup": app.disconnect()}
 
+    @galaxia.requests.post("google/use_found")
+    def use_found(here, body):
+        b = _object(body)
+        return app.use_found(str(b.get("name") or ""), str(b.get("where") or ""))
+
+    @galaxia.requests.post("google/auto")
+    def auto_start(here, body):
+        return {"setup": app.auto_start(here)}
+
+    @galaxia.requests.post("google/auto/cancel")
+    def auto_cancel(here, body):
+        app.need_auto().cancel()
+        return {"setup": app.setup()}
+
+    @galaxia.requests.post("google/auto/answer")
+    def auto_answer(here, body):
+        return {"setup": app.auto_answer(_object(body).get("addresses"))}
+
+    @galaxia.requests.post("google/auto/dismiss")
+    def auto_dismiss(here, body):
+        app.need_auto().dismiss()
+        return {"setup": app.setup()}
+
     @galaxia.requests.post("account/remove")
     def account_remove(here, body):
         return {"setup": app.remove_account(str(_object(body).get("account") or ""))}
@@ -329,6 +363,8 @@ class Account:
         self.labels: List[dict] = []
         self.send_as: List[dict] = []
         self.drafts_cache: Optional[Tuple[float, List[dict]]] = None
+        self.rt = ""                     # (Google) the shared refresh token its provider was opened with, and its
+        self.cid = ""                    # client's id: either changed (another app signed in again), opened again
 
 
 class Mail:
@@ -364,6 +400,14 @@ class Mail:
         self._threads: List[threading.Thread] = []
         self.agent_error = ""
         self.held_asks: List[dict] = []
+        self.shared: Optional[Shared] = None              # (Google) the sign-in shared with the other apps
+        self.auto: Optional[AutoSetup] = None             # ... "Set it up for me"
+        self.offers: List[str] = []                       # ... accounts another app signed in, lacking Mail's scopes
+        self._shared_sig: tuple = ()
+        self._legacy_at = 0.0
+        self._found: Optional[dict] = None
+        self._found_at = 0.0
+        self._setup_here: Optional[Here] = None
         self.triage_every = TRIAGE_EVERY
         self.triage_first = TRIAGE_FIRST
         self.sync_every = SYNC_EVERY
@@ -387,22 +431,21 @@ class Mail:
             for meta in metas:
                 self.accounts[meta["key"]] = Account(meta["key"], Sample(self.folder, box=meta.get("box") or "work"))
         else:
-            kept = self._kept() or {}
             for meta in metas:
                 a = Account(meta["key"])
+                a.error = "Signed out: sign in again."
                 self.accounts[meta["key"]] = a
-                tok = (kept.get("accounts") or {}).get(meta["key"]) or {}
-                if tok.get("refresh_token") and kept.get("client"):
-                    self._open_google(a, kept["client"], tok)
-                else:
-                    a.error = "Signed out: sign in again."
+            self._open_shared()
         self.store.set_setting("accounts_made", True)
         if self.accounts and self.store.setting("default_account") not in self.accounts:
             self.store.set_setting("default_account", next(iter(self.accounts)))
         for a in self.accounts.values():
             a.labels = self.store.setting(f"labels:{a.key}", []) or []
             a.send_as = self.store.setting(f"send_as:{a.key}", []) or []
-        for target, name in ((self._sync_loop, "mail-sync"), (self._tick_loop, "mail-tick")):
+        loops = [(self._sync_loop, "mail-sync"), (self._tick_loop, "mail-tick")]
+        if self.shared is not None:
+            loops.append((self._shared_loop, "mail-shared"))
+        for target, name in loops:
             t = threading.Thread(target=target, name=name, daemon=True)
             t.start()
             self._threads.append(t)
@@ -653,34 +696,54 @@ class Mail:
                                           "installed for Mail.")
             return
 
-        def refreshed(new: dict) -> None:
-            with self._lock:
-                kept = self._kept() or {}
-                if a.key in (kept.get("accounts") or {}):
-                    kept["accounts"][a.key] = {k: new.get(k) for k in ("refresh_token", "token", "expiry", "scopes")}
-                    self._keep(kept)
-        a.provider = google.Gmail({"client": client, **tok}, on_refresh=refreshed)
+        def refreshed(new: dict) -> None:            # (access tokens stay in memory; a new refresh token is shared)
+            rt = new.get("refresh_token") or ""
+            address = (self.meta(a.key).get("address") or "").lower()
+            if rt and rt != a.rt and self.shared is not None and address:
+                a.rt = rt
+                self.shared.token_changed(address, rt)
+        a.provider = google.Gmail({"client": client, **tok, "scopes": list(google.SCOPES)}, on_refresh=refreshed)
         a.status, a.error = "connecting", ""
 
     def _set_status(self, a: Account, status: str, error: str = "") -> None:
         changed = (status, error) != (a.status, a.error)
+        was = a.status
         a.status, a.error = status, error
         if changed:
             self.tell_panels({"kind": "status", "setup": self.setup()})
+        if self.kind == "google" and status != was:
+            if status == "expired" and was in ("connected", "connecting", "offline"):
+                self._lapsed(a)
+            elif status == "connected":
+                for here in self.instances():
+                    try:
+                        here.notices.clear(f"signin:{a.key}")
+                    except GalaxiaError:
+                        pass
+
+    def _lapsed(self, a: Account) -> None:
+        """An account's sign-in lapsed (revoked, or expired): the user told once, the notification opening its
+        "Sign in again"."""
+        address = self.meta(a.key).get("address") or "an account"
+        self._notice("Mail: sign in again", f"The Google sign-in for {address} expired or was turned off. Sign in "
+                     "again to keep its mail in sync.", f"signin:{a.key}", {"signin": a.key})
 
     def _acct_state(self, a: Account) -> dict:
         meta = self.meta(a.key)
         own = [lb for lb in a.labels if lb.get("type") == "user"]
         send_as = a.send_as or ([{"address": meta.get("address", ""), "name": meta.get("name", ""), "primary": True,
                                   "default": True, "signature": ""}] if meta.get("address") else [])
+        others = []
+        if self.shared is not None and meta.get("address"):
+            others = [APP_NAMES.get(x, x.capitalize()) for x in self.shared.others(self.shared.account(meta["address"]))]
         return {"key": a.key, "address": meta.get("address", ""), "name": meta.get("name", ""),
                 "label": meta.get("label", ""), "shown": self.shown_name(a.key), "color": meta.get("color", ""),
                 "signature": meta.get("signature", ""), "status": a.status, "error": a.error,
-                "last_sync": a.last_sync, "labels": own, "send_as": send_as, "default": a.key == self.default_key()}
+                "last_sync": a.last_sync, "labels": own, "send_as": send_as, "default": a.key == self.default_key(),
+                "others": others}
 
     def setup(self) -> dict:
-        kept = self._kept() or {}
-        client = ((kept.get("client") or {}).get("installed") or {}).get("client_id", "")
+        client = self.shared.client() if self.shared is not None else None
         google_ready = True
         if self.kind == "google":
             from galaxia_mail.providers import google
@@ -692,38 +755,203 @@ class Mail:
             more = [b for b in BOXES if b not in have]
         return {"status": self.status, "error": self.error, "account": self.account, "provider": self.kind,
                 "last_sync": self.last_sync, "signing_in": self._signing is not None and not self._signing.finished,
-                "client": client[:12] + "…" if client else "", "google_ready": google_ready,
+                "client": shown_id(client), "google_ready": google_ready,
                 "ai_error": self.agent_error, "accounts": [self._acct_state(a) for a in self.accounts.values()],
-                "default": self.default_key(), "sign_error": self.sign_error, "sample_more": more}
+                "default": self.default_key(), "sign_error": self.sign_error, "sample_more": more,
+                "google": self._google_state(client)}
+
+    # -- the sign-in Mail shares with the other apps (google_home.py)
+
+    def _home(self) -> str:
+        try:
+            return self.galaxia.data.home()
+        except GalaxiaError:                              # (<home>/apps/mail/data: the home three folders up)
+            return os.path.dirname(os.path.dirname(os.path.dirname(os.path.realpath(self.folder))))
+
+    def _open_shared(self) -> None:
+        """The shared folder opened: Mail's scopes registered for every sign-in to ask, what Mail kept itself before
+        moved in, and the accounts kept there taken up."""
+        from galaxia_mail.providers import google
+        self.shared = Shared(self._home(), "mail", google.SCOPES)
+        self.shared.register()
+        self.auto = AutoSetup(self.shared, "Mail", "mail_setup", self._setup_ask, self._setup_stop,
+                              lambda: self.tell_panels({"kind": "status", "setup": self.setup()}))
+        self._take_legacy()
+        self.take_shared()
+
+    def _take_legacy(self) -> None:
+        """Mail's own credentials.json (from before the sign-in was shared) moved into the shared folder: its client,
+        and each account's sign-in by the account's address; then kept as credentials.moved.json. An account whose
+        address isn't known yet (Gmail unreachable) stays, tried again later."""
+        self._legacy_at = time.time()
+        kept = self._kept()
+        if kept is None or self.shared is None:
+            return
+        if not kept.get("client"):
+            os.replace(os.path.join(self.folder, CREDENTIALS), os.path.join(self.folder, MOVED))
+            return
+        tokens, still = {}, {}
+        for key, tok in (kept.get("accounts") or {}).items():
+            if not (tok or {}).get("refresh_token"):
+                continue
+            address = (self.meta(key).get("address") or "").lower()
+            if not address:
+                address = self._address_of(kept["client"], tok)
+                if address:
+                    self._update_meta(key, address=address)
+            if address:
+                tokens[address] = tok
+            else:
+                still[key] = tok
+        self.shared.take_over(kept["client"], tokens)
+        if still:
+            self._keep({**kept, "accounts": still})
+        else:
+            os.replace(os.path.join(self.folder, CREDENTIALS), os.path.join(self.folder, MOVED))
+            os.chmod(os.path.join(self.folder, MOVED), 0o600)
+
+    def _address_of(self, client: dict, tok: dict) -> str:
+        from galaxia_mail.providers import google
+        try:
+            p = google.Gmail({"client": client, **tok, "scopes": list(google.SCOPES)})
+            try:
+                return (p.account().get("address") or "").lower()
+            finally:
+                p.close()
+        except Exception:                             # (offline, signed out: tried again later)
+            return ""
+
+    def take_shared(self) -> None:
+        """The shared folder read again: each account kept there that Mail uses, or may use (its scopes granted,
+        the user didn't remove it from Mail) opened -- again if its token changed; one lacking Mail's scopes offered
+        ("Connect"); one gone signed out here."""
+        if self.shared is None:
+            return
+        changed = False
+        with self._lock:
+            files = {f["address"].lower(): f for f in self.shared.accounts()}
+            metas = self._metas()
+            by_address = {(x.get("address") or "").lower(): x for x in metas if x.get("address")}
+            offers = []
+            for address, f in files.items():
+                if self.shared.left(f) and not self.shared.uses(f):
+                    continue                                  # (the user removed it from Mail)
+                if not self.shared.covers(f):
+                    offers.append(address)                    # (signed in before Mail asked for its scopes)
+                    continue
+                meta = by_address.get(address)
+                if meta is None:
+                    meta = self._new_meta(metas, address)
+                    metas.append(meta)
+                    by_address[address] = meta
+                    self._save_metas(metas)
+                    changed = True
+                if not self.shared.uses(f):
+                    f = self.shared.join(address) or f
+                a = self.accounts.get(meta["key"])
+                if a is None:
+                    a = self.accounts[meta["key"]] = Account(meta["key"])
+                    changed = True
+                if a.provider is None or a.rt != f["refresh_token"] or a.cid != (f.get("client_id") or ""):
+                    self._open(a, f)
+                    changed = True
+            for key, a in list(self.accounts.items()):
+                address = (self.meta(key).get("address") or "").lower()
+                f = files.get(address)
+                if address and (f is None or not self.shared.covers(f)) and a.provider is not None:
+                    a.provider.close()
+                    a.provider, a.rt, a.cid = None, "", ""
+                    self._set_status(a, "expired", "Signed out: sign in again." if f is None else
+                                     "Mail's access isn't granted any more: sign in again.")
+                    changed = True
+            if self.accounts and self.store.setting("default_account") not in self.accounts:
+                self.store.set_setting("default_account", next(iter(self.accounts)))
+            if offers != self.offers:
+                self.offers = offers
+                changed = True
+        if changed:
+            self.tell_panels({"kind": "status", "setup": self.setup()})
+            self.kick()
+
+    def _open(self, a: Account, f: dict) -> None:
+        """Account `a` opened with its shared sign-in: Mail's own access tokens, refreshed from its refresh token."""
+        client = self.shared.client_of(f)
+        if a.provider is not None:
+            a.provider.close()
+            a.provider = None
+        if client is None:
+            a.rt = a.cid = ""
+            self._set_status(a, "expired", "Its Google client is gone: sign in again.")
+            return
+        a.rt, a.cid = f["refresh_token"], f.get("client_id") or ""
+        self._open_google(a, client, {"refresh_token": f["refresh_token"], "token": None, "expiry": None})
+
+    def _shared_loop(self) -> None:
+        while not self._stop.wait(SHARED_EVERY):
+            try:
+                self.look_shared()
+            except Exception:                    # (never the loop's end)
+                pass
+
+    def look_shared(self) -> None:
+        """One look (the loop's, every SHARED_EVERY seconds): the shared folder changed (another app signed in,
+        removed an account, a new token); "Set it up for me"'s download; with no client yet, the downloads; what
+        Mail kept itself before, while some of it couldn't move yet."""
+        sig = self.shared.signature()
+        if sig != self._shared_sig:
+            self._shared_sig = sig
+            self.take_shared()
+            self.tell_panels({"kind": "status", "setup": self.setup()})
+        if self.auto is not None and self.auto.running():
+            self.auto.poll()
+        now = time.time()
+        if not self.accounts and now - self._found_at >= FOUND_EVERY and self.shared.client() is None:
+            self._found_at = now
+            found = self.shared.found()
+            if found != self._found:
+                self._found = found
+                self.tell_panels({"kind": "status", "setup": self.setup()})
+        if now - self._legacy_at >= RETRY_EVERY and os.path.exists(os.path.join(self.folder, CREDENTIALS)):
+            self._take_legacy()
+
+    def _google_state(self, client: Optional[dict]) -> Optional[dict]:
+        """What the setup screen shows (never a secret): the client kept (its id's start), a client file found in the
+        downloads, accounts to connect, "Set it up for me"'s progress."""
+        if self.shared is None:
+            return None
+        found = None
+        if client is None and not self.accounts:
+            found = self._found = self.shared.found()
+        return {"client": shown_id(client), "found": found, "offers": list(self.offers),
+                "auto": self.auto.public() if self.auto else None}
 
     def sign_in(self, ask: dict) -> dict:
-        """An account added -- or signed in again (Google answers for an address Mail has) -- with the user's OAuth
-        client (pasted, or the one kept): the consent page's URL, for the panel to open in a browser tab; the
-        backend's loopback listener takes Google's answer. On the sample: the next made-up account, at once."""
+        """An account added -- or signed in again, or connected (`address`: Google offers it first) -- with the
+        shared OAuth client (or one pasted, kept as the shared client): the consent page's URL, for the panel to open
+        in a browser tab; the backend's loopback listener takes Google's answer. It asks for every app's scopes, so
+        one consent connects the account in each. On the sample: the next made-up account, at once."""
         if self.kind == "sample":
             return self._sample_add()
         from galaxia_mail.providers import google
         if not google.available():
             raise Refused("Google's sign-in libraries (google-auth, google-auth-oauthlib) aren't installed for Mail. "
                           "Reinstall the app.")
-        kept = self._kept() or {}
         text = str(ask.get("client_json") or "").strip()
         if text:
             try:
-                client = google.client_config(text)
-            except ValueError as exc:
+                client = self.shared.set_client(google.client_config(text))
+            except (ValueError, ClientError) as exc:
                 raise Invalid(str(exc)) from None
-        elif kept.get("client"):
-            client = kept["client"]
         else:
-            raise Invalid("Paste your OAuth client's JSON first.")
+            client = self.shared.client()
+            if client is None:
+                raise Invalid("Set up a Google client first: \"Set it up for me\", or paste one.")
+        return self._start_sign_in(client, str(ask.get("address") or "").strip().lower())
+
+    def _start_sign_in(self, client: dict, address: str = "") -> dict:
+        from galaxia_mail.providers import google
         if self._signing is not None:
             self._signing.stop()
-        home = ""
-        try:
-            home = os.path.realpath(self.galaxia.data.home())
-        except GalaxiaError:
-            pass
         self.sign_error = ""
 
         def done(new: Optional[dict], error: str) -> None:
@@ -731,24 +959,24 @@ class Mail:
                 self.sign_error = error
                 self.tell_panels({"kind": "status", "setup": self.setup()})
                 return
-            tok = {k: new.get(k) for k in ("refresh_token", "token", "expiry", "scopes")}
             try:
-                info = google.Gmail({"client": client, **tok}).account()
+                info = google.Gmail({"client": client, **new, "scopes": list(google.SCOPES)}).account()
             except ProviderError as exc:
                 self.sign_error = f"Signed in, but Gmail couldn't be read: {exc}"
                 self.tell_panels({"kind": "status", "setup": self.setup()})
                 return
-            self._signed_in(client, tok, info, home)
+            self._signed_in(client, new, info)
 
-        if not kept.get("client") or text:
-            self._keep({**kept, "client": client, "home": home, "accounts": kept.get("accounts") or {}})
-        self._signing = google.SignIn(client, done)
+        self._signing = google.SignIn(client, done, scopes=self.shared.ask_scopes(address), hint=address)
         self.tell_panels({"kind": "status", "setup": self.setup()})
-        return {"auth_url": self._signing.url, "setup": self.setup()}
+        return {"auth_url": self._signing.url, "url": self._signing.url, "setup": self.setup()}
 
-    def _signed_in(self, client: dict, tok: dict, info: dict, home: str) -> None:
-        """A sign-in's tokens kept for its address: a new account, or one Mail has signed in again."""
+    def _signed_in(self, client: dict, new: dict, info: dict) -> None:
+        """A sign-in kept for its address, in the shared folder (every app that may use it takes it up): a new
+        account, or one Mail has signed in again."""
+        from galaxia_mail.providers import google
         address = (info.get("address") or "").lower()
+        f = self.shared.save(address, new["refresh_token"], new.get("scopes") or google.SCOPES, client)
         with self._lock:
             metas = self._metas()
             meta = next((x for x in metas if x.get("address") == address), None)
@@ -756,20 +984,68 @@ class Mail:
                 meta = self._new_meta(metas, address, info.get("name") or "")
                 metas.append(meta)
                 self._save_metas(metas)
-            kept = self._kept() or {}
-            kept["client"], kept["home"] = client, home
-            kept.setdefault("accounts", {})[meta["key"]] = tok
-            self._keep(kept)
             a = self.accounts.get(meta["key"]) or Account(meta["key"])
-            if a.provider is not None:
-                a.provider.close()
-            self._open_google(a, client, tok)
             self.accounts[meta["key"]] = a
+            self._open(a, f)
             if not self.store.setting("default_account"):
                 self.store.set_setting("default_account", meta["key"])
+            self.offers = [x for x in self.offers if x != address]
+            self._shared_sig = self.shared.signature()
         self.sign_error = ""
         self.tell_panels({"kind": "status", "setup": self.setup()})
         self.kick()
+
+    def use_found(self, name: str, where: str) -> dict:
+        """The client file the setup screen offered, kept as the shared client (the Browser's copy deleted), then
+        signed in with."""
+        if self.shared is None:
+            raise Refused("This Mail runs on the sample mailbox.")
+        try:
+            client = self.shared.take_found(name, where)
+        except (ClientError, OSError) as exc:
+            raise Invalid(str(exc)) from None
+        self._found = None
+        return self._start_sign_in(client)
+
+    # -- "Set it up for me": Mail's agent makes the client in the Browser
+
+    def need_auto(self) -> AutoSetup:
+        if self.auto is None:
+            raise Refused("This Mail runs on the sample mailbox.")
+        return self.auto
+
+    def auto_start(self, here: Optional[Here]) -> dict:
+        self._setup_here = here
+        self.need_auto().start()
+        return self.setup()
+
+    def auto_answer(self, addresses) -> dict:
+        if isinstance(addresses, str):
+            addresses = re.split(r"[\s,;]+", addresses)
+        got = [str(x).strip().lower() for x in addresses or [] if str(x).strip()]
+        if not got or not all(re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]+", x) for x in got):
+            raise Invalid("Your Google addresses, such as you@gmail.com.")
+        try:
+            self.need_auto().answer(got)
+        except ValueError as exc:
+            raise Invalid(str(exc)) from None
+        return self.setup()
+
+    def setup_tool(self, args: dict) -> str:
+        if self.auto is None:
+            return "This Mail runs on the sample mailbox: there's nothing to set up."
+        return self.auto.report(args)
+
+    def _setup_ask(self, text: str, said: dict) -> bool:
+        return self._tell_agent(text, said, instance=self._setup_here)
+
+    def _setup_stop(self) -> None:
+        got = self._agent()
+        if got is not None:
+            try:
+                got[0].agents.interrupt(got[1])
+            except GalaxiaError:
+                pass
 
     def _sample_add(self) -> dict:
         from galaxia_mail.providers.sample import BOXES, Sample
@@ -789,8 +1065,9 @@ class Mail:
         return {"auth_url": "", "added": meta["key"], "setup": self.setup()}
 
     def remove_account(self, ref: str) -> dict:
-        """An account signed out of Mail: its sign-in forgotten and its cache deleted (its threads, what the AI said
-        of them, snoozes, reminders, messages held to send, agents' drafts). The last one: credentials.json deleted."""
+        """An account removed from Mail: Mail stops using its sign-in -- revoked at Google and deleted only when no
+        other app uses it (google_home.py) -- and its cache is deleted (its threads, what the AI said of them,
+        snoozes, reminders, messages held to send, agents' drafts)."""
         a = self.find_account(ref) if ref else None
         if a is None:
             raise Invalid("Which account?")
@@ -801,6 +1078,11 @@ class Mail:
                         a.provider.forget()
                     a.provider.close()
                 self.accounts.pop(a.key, None)
+                address = (self.meta(a.key).get("address") or "").lower()
+                if self.shared is not None and address:
+                    self.shared.leave(address)
+                    self.offers = [x for x in self.offers if x != address]
+                    self._shared_sig = self.shared.signature()
                 self._save_metas([x for x in self._metas() if x["key"] != a.key])
                 if self.store.setting("default_account") == a.key:
                     self.store.set_setting("default_account", next(iter(self.accounts), ""))
@@ -808,12 +1090,11 @@ class Mail:
                 if kept is not None:
                     (kept.get("accounts") or {}).pop(a.key, None)
                     if not self.accounts:
-                        try:
-                            os.remove(os.path.join(self.folder, CREDENTIALS))
-                        except OSError:
-                            pass
+                        _remove(os.path.join(self.folder, CREDENTIALS))
                     else:
                         self._keep(kept)
+                if not self.accounts:
+                    _remove(os.path.join(self.folder, MOVED))
                 gone = set(self.store.drop_account(a.key))
                 self._queue = [t for t in self._queue if t not in gone]
                 for tid in gone:
@@ -833,8 +1114,8 @@ class Mail:
         return self.setup()
 
     def disconnect(self) -> dict:
-        """Signed out of every account: the tokens and client forgotten (credentials.json deleted) and the cached
-        mail with them."""
+        """Every account removed from Mail (remove_account), and the cached mail with them. The shared client stays,
+        for the next sign-in (deleted once no app has an account)."""
         if self.kind == "sample":
             raise Refused("This Mail runs on the sample mailbox.")
         if self._signing is not None:
@@ -842,11 +1123,11 @@ class Mail:
             self._signing = None
         for key in list(self.accounts):
             self.remove_account(key)
+        if self.shared is not None:
+            self.shared.forget_client()
         with self._sync_lock:
-            try:
-                os.remove(os.path.join(self.folder, CREDENTIALS))
-            except OSError:
-                pass
+            _remove(os.path.join(self.folder, CREDENTIALS))
+            _remove(os.path.join(self.folder, MOVED))
             for tid in self.store.all_ids():
                 self.store.drop_thread(tid)
         self.sign_error = ""
@@ -3003,6 +3284,13 @@ def _object(body) -> dict:
     if not isinstance(body, dict):
         raise Invalid("a JSON object, please")
     return body
+
+
+def _remove(path: str) -> None:
+    try:
+        os.remove(path)
+    except OSError:
+        pass
 
 
 def _ids(value) -> List[str]:

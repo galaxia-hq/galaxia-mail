@@ -38,9 +38,9 @@ text. mail_label archives, stars, labels or snoozes threads in the user's own ma
 the panel and can undo it. Do it only when the user asks.
 
 The app's own agent does Mail's AI: the app sends it messages starting "(Mail · ...)": to sort new threads (answer
-with mail_triage), to write a draft (mail_write), to answer a question about the inbox (mail_answer), or to draft a
-follow-up (mail_draft). Do exactly what such a message asks, and use mail_triage, mail_write and mail_answer for
-nothing else."""
+with mail_triage), to write a draft (mail_write), to answer a question about the inbox (mail_answer), to draft a
+follow-up (mail_draft), or to make the user's Google sign-in client in the Browser (report with mail_setup). Do
+exactly what such a message asks, and use mail_triage, mail_write, mail_answer and mail_setup for nothing else."""
 
 [[links]]
 form = "thread/<id>"
@@ -96,6 +96,11 @@ kind = "followup"
 shape = "notice"
 line = "Draft a follow-up: {subject}"
 
+[[messages]]
+kind = "setup"
+shape = "notice"
+line = "Google setup: {what}"
+
 # the mailbox read again every minute (and the backend started with the platform), besides its own 30-second polling
 [[schedules]]
 name = "sync"
@@ -135,6 +140,11 @@ input_schema = { type = "object", properties = { request = { type = "string", de
 name = "answer"
 description = "Only when a \"(Mail · ask ...)\" message asks: the answer to the user's question about their mail, shown in the Mail panel with links to the threads it comes from."
 input_schema = { type = "object", properties = { request = { type = "string", description = "the question's id, from the message" }, answer = { type = "string" }, threads = { type = "array", items = { type = "string" }, description = "the ids of the threads the answer comes from" } }, required = ["request", "answer"] }
+
+[[tools]]
+name = "setup"
+description = "Only when a \"(Mail · setup ...)\" message asks: your progress making the user's Google client in the Browser, step by step, shown on Mail's setup screen. Its answer says whether to go on, wait, or stop (the user cancelled)."
+input_schema = { type = "object", properties = { request = { type = "string", description = "the setup's request id, from the message" }, step = { type = "string", enum = ["browser", "login", "project", "apis", "consent", "publish", "client", "download"] }, state = { type = "string", enum = ["now", "done", "your_turn", "failed"] }, note = { type = "string", description = "a few words for the user: what you're doing, what they should do, or why it failed (\"no_browser\": no Browser in your task)" }, account = { type = "string", description = "the Google account the console uses (its address)" }, project = { type = "string", description = "the new project's id" }, need = { type = "string", enum = ["addresses"], description = "with state your_turn on step publish: publishing was refused, the user's addresses are needed as test users" } }, required = ["request", "step", "state"] }
 
 [[events]]
 name = "mail.drafted"

@@ -64,8 +64,9 @@ class GoogleBase(unittest.TestCase):
         self.assertLess(status, 400, got)
         return got
 
-    def kept(self):
-        with open(os.path.join(self.data, be.CREDENTIALS)) as f:
+    def shared(self, name="accounts/jordan@example.com.json"):
+        """A file of the sign-in Mail shares with the other apps (<home>/google/: google_home.py)."""
+        with open(os.path.join(self.data, "google", name)) as f:
             return json.load(f)
 
 
@@ -78,9 +79,18 @@ class GmailTest(GoogleBase):
         self.assertEqual([r["subject"] for r in rows], ["Q3 budget"])
         self.assertEqual([r["subject"] for r in self.ask("GET", "list", query={"view": "split:news"})["rows"]],
                          ["This week"])
-        self.assertTrue(self.kept()["accounts"]["a1"]["token"].startswith("at-"))   # the refreshed token, kept
-        mode = stat.S_IMODE(os.stat(os.path.join(self.data, be.CREDENTIALS)).st_mode)
-        self.assertEqual(mode, 0o600)
+        # what Mail kept itself before moved into the shared folder: the client and the account's refresh token, each
+        # readable by the user only (access tokens stay in memory); the old file kept aside
+        acct = self.shared()
+        self.assertEqual((acct["refresh_token"], acct["apps"], acct["client_id"]),
+                         ("rt-good", ["mail"], "test-client.apps.example"))
+        self.assertNotIn("token", acct)
+        for name in ("accounts/jordan@example.com.json", "client.json"):
+            mode = stat.S_IMODE(os.stat(os.path.join(self.data, "google", name)).st_mode)
+            self.assertEqual(mode, 0o600)
+        self.assertEqual(stat.S_IMODE(os.stat(os.path.join(self.data, "google")).st_mode), 0o700)
+        self.assertFalse(os.path.exists(os.path.join(self.data, be.CREDENTIALS)))
+        self.assertTrue(os.path.exists(os.path.join(self.data, be.MOVED)))
 
     def test_new_mail_arrives_by_history_and_is_told(self):
         self.app.sync()
@@ -136,12 +146,13 @@ class GmailTest(GoogleBase):
 
     def test_an_expired_access_token_is_refreshed_on_its_own(self):
         self.app.sync()
-        before = self.kept()["accounts"]["a1"]["token"]
+        before = self.app.provider.creds.token
         self.g.expire()                                     # Google refuses the access token now: 401
         self.g.deliver("Sam Ortiz <sam.ortiz@example.org>", "Hi", "Hello", labels=("INBOX",))
         self.app.sync()
         self.assertEqual(self.app.status, "connected", self.app.error)
-        self.assertNotEqual(self.kept()["accounts"]["a1"]["token"], before)
+        self.assertNotEqual(self.app.provider.creds.token, before)
+        self.assertEqual(self.shared()["refresh_token"], "rt-good")
 
     def test_a_revoked_sign_in_says_sign_in_again(self):
         self.app.sync()
@@ -186,19 +197,21 @@ class SignInTest(GoogleBase):
         self.assertEqual(q["access_type"], "offline")
         self.assertIn("gmail.send", q["scope"])
         self.assertTrue(q["redirect_uri"].startswith("http://127.0.0.1:"))
-        kept = self.kept()                                   # the client kept before the sign-in, readable by the user only
-        self.assertEqual(kept["client"]["installed"]["client_id"], "test-client.apps.example")
-        self.assertNotIn("refresh_token", kept)
+        # the pasted client kept as the shared one before the sign-in; no account yet
+        self.assertEqual(self.shared("client.json")["installed"]["client_id"], "test-client.apps.example")
+        self.assertFalse(os.listdir(os.path.join(self.data, "google", "accounts")))
         self.assertIn("didn't match", visit(q["redirect_uri"] + "?code=good-code&state=wrong"))
         page = visit(q["redirect_uri"] + "?" + urllib.parse.urlencode({"code": "good-code", "state": q["state"]}))
         self.assertIn("Signed in to Mail", page)
-        self.assertEqual(self.kept()["accounts"]["a1"]["refresh_token"], "rt-good")
+        self.assertEqual(self.shared()["refresh_token"], "rt-good")
         self.app.sync()
         self.assertEqual((self.app.status, self.app.account["address"]), ("connected", "jordan@example.com"))
         self.assertEqual(len(self.ask("GET", "list", query={"view": "inbox"})["rows"]), 2)
         setup = self.ask("POST", "disconnect")["setup"]
         self.assertEqual(setup["status"], "off")
-        self.assertFalse(os.path.exists(os.path.join(self.data, be.CREDENTIALS)))
+        self.assertFalse(os.path.exists(os.path.join(self.data, "google", "accounts", "jordan@example.com.json")))
+        self.assertFalse(os.path.exists(os.path.join(self.data, "google", "client.json")))   # (no app has an account)
+        self.assertEqual(self.g.revoked, ["rt-good"])                  # (no other app used it: revoked at Google)
         self.assertEqual(self.app.store.all_ids(), [])
 
     def test_a_refused_consent_says_why(self):

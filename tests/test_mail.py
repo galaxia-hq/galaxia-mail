@@ -94,14 +94,15 @@ class ManifestTest(unittest.TestCase):
         self.assertEqual((m.name, m.label, m.instances, m.access), ("mail", "Mail", "one", "task"))
         self.assertEqual([t.mcp("mail")["name"] for t in m.tools],
                          ["mail_read", "mail_search", "mail_draft", "mail_label", "mail_triage", "mail_write",
-                          "mail_answer"])
+                          "mail_answer", "mail_setup"])
         self.assertEqual([(s.name, s.every) for s in m.schedules], [("sync", 60)])
         self.assertEqual(m.link("thread/t-1")[1], {"id": "t-1"})
         self.assertEqual(m.link("search/from:maya budget")[1], {"query": "from:maya budget"})
-        self.assertEqual([x.kind for x in m.messages], ["triage", "write", "ask", "followup"])
+        self.assertEqual([x.kind for x in m.messages], ["triage", "write", "ask", "followup", "setup"])
         self.assertTrue(m.capabilities.message_agents and m.capabilities.notify and m.capabilities.context)
         self.assertIn("You never send mail", m.instructions)
-        for f in ("panel/index.html", "panel/panel.js", "panel/panel.css", "panel/when.js", m.mark):
+        for f in ("panel/index.html", "panel/panel.js", "panel/panel.css", "panel/when.js", "panel/google-setup.js",
+                  "panel/google-setup.css", "galaxia_mail/google_setup.md", m.mark):
             self.assertTrue(os.path.isfile(os.path.join(FOLDER, f)), f)
 
 

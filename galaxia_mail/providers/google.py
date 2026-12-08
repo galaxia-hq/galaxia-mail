@@ -15,6 +15,7 @@ import time
 import urllib.parse
 from typing import Callable, Dict, Iterable, List, Optional, Tuple
 
+from galaxia_mail.google_home import granted
 from galaxia_mail.mime import b64url, b64url_decode, parse_gmail
 from galaxia_mail.providers.base import AuthExpired, HistoryGone, NotFoundError, Offline, Provider, ProviderError
 
@@ -86,17 +87,21 @@ def _free_port() -> int:
 
 class SignIn:
     """One sign-in: a listener on 127.0.0.1:<free port> for Google's redirect, the consent page's URL to open, and
-    `done(kept, error)` called once -- with what to keep, or why it failed."""
+    `done(kept, error)` called once -- with what to keep (its `scopes`: what Google granted), or why it failed.
+    `scopes`: what it asks for (every app's: google_home.py); `hint`: the account Google offers first."""
 
-    def __init__(self, client: dict, done: Callable[[Optional[dict], str], None], scopes: List[str] = SCOPES):
+    def __init__(self, client: dict, done: Callable[[Optional[dict], str], None], scopes: List[str] = SCOPES,
+                 hint: str = ""):
         from google_auth_oauthlib.flow import Flow
         self.client, self.done, self.finished = client, done, False
+        self.scopes = list(scopes)
         self.port = _free_port()
         self.redirect = f"http://127.0.0.1:{self.port}/"
         self.flow = Flow.from_client_config(client, scopes=scopes, redirect_uri=self.redirect,
                                             autogenerate_code_verifier=True)
+        more = {"login_hint": hint} if hint else {}
         self.url, self.state = self.flow.authorization_url(access_type="offline", prompt="consent",
-                                                           include_granted_scopes="true")
+                                                           include_granted_scopes="true", **more)
         me = self
 
         class Handler(http.server.BaseHTTPRequestHandler):
@@ -135,6 +140,7 @@ class SignIn:
         if q.get("error"):
             self._finish(None, "Google said: " + q["error"].replace("_", " "))
             return False, "Google didn't sign you in. You can close this tab and try again from the Mail panel."
+        os.environ.setdefault("OAUTHLIB_RELAX_TOKEN_SCOPE", "1")   # (Google may grant more scopes, or fewer)
         try:
             self.flow.fetch_token(code=q["code"])
         except Exception as exc:            # (oauthlib's and requests' errors alike)
@@ -145,7 +151,9 @@ class SignIn:
             self._finish(None, "Google gave no refresh token. Remove Mail's access in your Google account and sign "
                                "in again.")
             return False, "Google gave no refresh token. Try again from the Mail panel."
-        self._finish(kept_of(creds, self.client), "")
+        kept = kept_of(creds, self.client)
+        kept["scopes"] = granted(self.flow, self.scopes)
+        self._finish(kept, "")
         return True, "You can close this tab and go back to Galaxia."
 
     def _finish(self, kept: Optional[dict], error: str) -> None:

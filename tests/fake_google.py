@@ -70,6 +70,8 @@ class FakeGoogle:
         self.n = 0
         self.calls: List[tuple] = []
         self.server = None
+        self.revoked: List[str] = []              # refresh tokens revoked (POST /revoke), in order
+        self.granting: Dict[str, List[str]] = {}  # sign-in code -> the scopes Google grants it (else Gmail's)
 
     def add_user(self, address: str, send_as=()) -> Box:
         """Another user: their refresh token is "rt-<name>", their sign-in code "code-<name>" (<name>: the address
@@ -123,6 +125,12 @@ class FakeGoogle:
                 if u.path == "/token":
                     code, body = me.token(dict(urllib.parse.parse_qsl(raw.decode())))
                     return self._send(code, body)
+                if u.path == "/revoke":
+                    tok = dict(urllib.parse.parse_qsl(raw.decode())).get("token", "")
+                    with me.lock:
+                        me.revoked.append(tok)
+                        me.refresh_tokens.pop(tok, None)
+                    return self._send(200, {})
                 auth = self.headers.get("Authorization", "")
                 if not auth.startswith("Bearer ") or auth[7:] not in me.tokens:
                     return self._send(401, {"error": {"code": 401, "message": "Invalid Credentials"}})
@@ -287,10 +295,10 @@ class FakeGoogle:
             self.n += 1
             tok = f"at-{self.n}"
             self.tokens[tok] = user
-            out = {"access_token": tok, "expires_in": 3600, "token_type": "Bearer",
-                   "scope": " ".join(["https://www.googleapis.com/auth/gmail.modify",
-                                      "https://www.googleapis.com/auth/gmail.compose",
-                                      "https://www.googleapis.com/auth/gmail.send"])}
+            scopes = self.granting.get(form.get("code") or "") or [
+                "https://www.googleapis.com/auth/gmail.modify", "https://www.googleapis.com/auth/gmail.compose",
+                "https://www.googleapis.com/auth/gmail.send"]
+            out = {"access_token": tok, "expires_in": 3600, "token_type": "Bearer", "scope": " ".join(scopes)}
             if form.get("grant_type") == "authorization_code":
                 out["refresh_token"] = next(k for k, v in self.refresh_tokens.items() if v == user)
             return 200, out

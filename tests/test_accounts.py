@@ -101,8 +101,8 @@ class GoogleAccountsTest(Helpers, unittest.TestCase):
         self.sign_in("code-jordan.lee")              # (the client kept: the second account needs no JSON)
         self.app.sync()
 
-    def kept(self):
-        with open(os.path.join(self.data, be.CREDENTIALS)) as f:
+    def shared(self, name):
+        with open(os.path.join(self.data, "google", name)) as f:
             return json.load(f)
 
     def test_two_accounts_signed_in_with_one_client_sync_into_one_inbox(self):
@@ -111,10 +111,9 @@ class GoogleAccountsTest(Helpers, unittest.TestCase):
         self.assertEqual([(a["key"], a["address"], a["status"]) for a in setup["accounts"]],
                          [("a1", ME, "connected"), ("a2", HOME, "connected")])
         self.assertEqual(setup["default"], "a1")
-        kept = self.kept()
-        self.assertEqual(kept["client"]["installed"]["client_id"], "test-client.apps.example")   # (kept once)
-        self.assertEqual({k: v["refresh_token"] for k, v in kept["accounts"].items()},
-                         {"a1": "rt-good", "a2": "rt-jordan.lee"})
+        self.assertEqual(self.shared("client.json")["installed"]["client_id"], "test-client.apps.example")  # (once)
+        self.assertEqual({a: self.shared(f"accounts/{a}.json")["refresh_token"] for a in (ME, HOME)},
+                         {ME: "rt-good", HOME: "rt-jordan.lee"})
         self.assertEqual(sorted(self.subjects("split:important")), ["Q3 budget", "Sunday dinner", "Trail run"])
         self.assertEqual(sorted(self.subjects("split:important", "a2")), ["Sunday dinner", "Trail run"])
         self.assertEqual(self.subjects("split:important", ME), ["Q3 budget"])
@@ -221,11 +220,12 @@ class GoogleAccountsTest(Helpers, unittest.TestCase):
         setup = self.ask("POST", "account/remove", {"account": "a2"})["setup"]
         self.assertEqual([a["key"] for a in setup["accounts"]], ["a1"])
         self.assertEqual(setup["default"], "a1")
-        self.assertEqual(list(self.kept()["accounts"]), ["a1"])
+        self.assertEqual(sorted(os.listdir(os.path.join(self.data, "google", "accounts"))), [f"{ME}.json"])
+        self.assertEqual(self.g.revoked, ["rt-jordan.lee"])
         self.assertEqual(self.subjects("inbox"), ["Q3 budget"])
         self.assertEqual(self.app.store.all_ids("a2"), [])
         self.ask("POST", "account/remove", {"account": ME})              # the last one: signed out of Mail
-        self.assertFalse(os.path.exists(os.path.join(self.data, be.CREDENTIALS)))
+        self.assertEqual(os.listdir(os.path.join(self.data, "google", "accounts")), [])
         self.assertEqual(self.ask("GET", "setup")["status"], "off")
 
 
@@ -285,10 +285,9 @@ class CarriedOverTest(Helpers, unittest.TestCase):
         (row,) = self.ask("GET", "list", query={"view": "split:important"})["rows"]
         self.assertEqual((row["id"], row["account"], row["summary"]), (tid, "a1", "Maya needs a yes by Thursday"))
         self.assertEqual(self.ask("GET", "state")["settings"]["undo_seconds"], 5)
-        with open(os.path.join(data, be.CREDENTIALS)) as f:
+        with open(os.path.join(data, "google", "accounts", f"{ME}.json")) as f:     # (moved into the shared folder)
             kept = json.load(f)
-        self.assertEqual((list(kept["accounts"]), kept["accounts"]["a1"]["refresh_token"], "refresh_token" in kept),
-                         (["a1"], "rt-good", False))
+        self.assertEqual((kept["refresh_token"], kept["apps"]), ("rt-good", ["mail"]))
         app.sync()
         self.assertEqual(app.status, "connected", app.error)
         self.assertEqual(app.store.setting("cursor:a1") != "", True)

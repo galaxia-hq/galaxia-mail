@@ -1663,11 +1663,25 @@ pictures blocked until "Show images"). Links open through Galaxia (galaxia.ui.li
   const CONSOLE = "https://console.cloud.google.com";
   // the sign-in screen: Mail's first account (the OAuth client set up, step by step), another account (the client
   // kept), or an account signed in again (`again`: its key)
+  const MANUAL = [
+    ["Make a Google Cloud project", `${CONSOLE}/projectcreate`, "Any name works, such as “Galaxia Mail and Calendar”."],
+    ["Turn on the Gmail API", `${CONSOLE}/apis/library/gmail.googleapis.com`, "Press Enable. (For Calendar too: the Google Calendar API.)"],
+    ["Set up the consent screen", `${CONSOLE}/auth/overview`, "Choose External; then publish the app for your own use, or add your addresses as test users."],
+    ["Create an OAuth client", `${CONSOLE}/auth/clients/create`, "Application type: Desktop app. Download its JSON, then paste or drop it below."],
+  ];
   function setupScreen(again) {
     const st = (S.setup && S.setup.status) || "off";
     const kept = !!(S.setup && S.setup.client);
     const re = acct(again) || (!many() && st === "expired" && kept ? S.accounts[0] : null);
     const adding = !re && kept && S.accounts.length > 0;
+    if (!re && !adding && S.setup && S.setup.google) {          // Mail's first account: the setup both apps share
+      const box = el("div", { id: "google-setup" });
+      const said = S.setup.sign_error || (!S.setup.google_ready ? "Google's sign-in libraries aren't installed for Mail. Reinstall the app from Galaxia's Apps page." : "");
+      window.GoogleSetup.draw(box, { app: "Mail", google: S.setup.google, signing: S.setup.signing_in, error: said, post,
+        signIn: googleSignIn, open: openUrl, manual: MANUAL,
+        lead: "Mail signs in to Google with a client of your own, so your mail goes straight from Google to this computer. You make it once in Google Cloud; Calendar uses it too." });
+      return el("div", { class: "scr" }, el("div", { style: "display:flex;align-items:center;gap:8px" }, el("h2", {}, "Connect Gmail")), box);
+    }
     const area = el("textarea", { placeholder: "Paste the client JSON here, or drop the file you downloaded", "aria-label": "OAuth client JSON", spellcheck: "false" });
     const said = (S.setup && (S.setup.sign_error || (!S.accounts.length && st !== "connecting" && S.setup.error))) || "";
     const err = el("div", { class: "err", role: "alert" }, said);
@@ -1677,7 +1691,7 @@ pictures blocked until "Show images"). Links open through Galaxia (galaxia.ui.li
     drop.addEventListener("drop", async (e) => { e.preventDefault(); drop.classList.remove("over"); const f = e.dataTransfer.files[0]; if (f) area.value = await f.text(); });
     const signing = S.setup && S.setup.signing_in;
     // (while Google's page is open, the button stays: a tab closed by mistake is signed in again from here)
-    const btn = el("button", { type: "button", class: "btn primary", onclick: () => signIn(area.value, err) }, "Sign in with Google");
+    const btn = el("button", { type: "button", class: "btn primary", onclick: () => signIn(area.value, err, re ? re.address : "") }, "Sign in with Google");
     const waiting = el("span", { class: "okline", role: "status" }, signing ? "Waiting for Google: finish in the tab that opened." : "");
     const link = (href, text) => el("a", { href, onclick: (e) => { e.preventDefault(); openUrl(href); } }, text);
     const steps = el("ol", { class: "steps" },
@@ -1702,10 +1716,15 @@ pictures blocked until "Show images"). Links open through Galaxia (galaxia.ui.li
   }
   // Google's consent page opened by the page, in a tab of its own (as every link of the panel's is: galaxia.ui.link);
   // the backend's loopback listener takes Google's answer
-  async function signIn(json, err) {
+  async function googleSignIn(json, address) {      // (the shared setup screen's: it says what failed)
+    const got = await post("connect", { client_json: json || "", address: address || "" });
+    S.setup = got.setup;
+    openUrl(got.auth_url);
+  }
+  async function signIn(json, err, address) {
     err.textContent = "";
     try {
-      const got = await post("connect", { client_json: json || "" });
+      const got = await post("connect", { client_json: json || "", address: address || "" });
       S.setup = got.setup;
       openUrl(got.auth_url);
       showScreen(() => setupScreen(S.screenAgain));
@@ -1810,7 +1829,8 @@ pictures blocked until "Show images"). Links open through Galaxia (galaxia.ui.li
       const status = el("span", { class: `conn ${a.status}`, title: a.error || "" }, el("span", { class: "dot" }), stWords[a.status] || a.status,
         a.last_sync && a.status === "connected" ? ` · synced ${window.agKit.ago(a.last_sync)}` : "");
       const confirm = removing === a.key ? el("div", { class: "acct-confirm", role: "alert" },
-        el("span", {}, `Remove ${a.address} from Mail? What Mail keeps of it here is deleted; nothing changes in Gmail.`),
+        el("span", {}, `Remove ${a.address} from Mail? What Mail keeps of it here is deleted; nothing changes in Gmail. ` +
+          ((a.others || []).length ? `${a.others.join(" and ")} still uses its Google sign-in.` : "Its Google sign-in is turned off, since no other app uses it.")),
         el("button", { type: "button", class: "btn danger", onclick: async () => {
           removing = "";
           const got = await acctPost("account/remove", { account: a.key }, `Removed ${a.address}.`);
@@ -1827,9 +1847,12 @@ pictures blocked until "Show images"). Links open through Galaxia (galaxia.ui.li
         swatches, sig, confirm);
     });
     const more = !sample || (S.setup.sample_more || []).length;
+    const offers = ((S.setup.google && S.setup.google.offers) || []).map((addr) => el("div", { class: "acct-row offer", "data-offer": addr },
+      el("div", { class: "acct-top" }, el("div", { class: "acct-id" }, el("div", {}, addr), el("div", { class: "acct-addr" }, "Signed in for another app")),
+        el("button", { type: "button", class: "btn primary", onclick: async () => { try { await googleSignIn("", addr); } catch (e) { toast(why(e)); } } }, `Connect ${addr}`))));
     return el("div", { class: "card", id: "set-accounts" }, el("h3", {}, "Accounts"),
       sample ? el("p", { class: "d", style: "color:var(--muted);font-size:12px" }, "Made-up accounts on the sample mailbox, for trying Mail.") : "",
-      ...rows,
+      ...rows, ...offers,
       el("div", { class: "acct-add" }, more ? el("button", { type: "button", class: "btn", onclick: () => addAccount() }, icon("plus", 13), sample ? "Add a sample account" : "Add an account") : "",
         many() ? el("span", { class: "d", style: "color:var(--muted);font-size:12px" }, "New messages go from the account in view, else the default; replies from the account the mail came to.") : ""));
   }
@@ -2007,6 +2030,7 @@ pictures blocked until "Show images"). Links open through Galaxia (galaxia.ui.li
   // a notification clicked: its thread opened; a link to Mail clicked in Chat: a thread, a message or a search
   galaxia.notices.onOpen((where) => {
     if (where && where.thread) { openThread(where.thread); post("notified", { thread: where.thread }).catch(() => {}); }
+    else if (where && where.signin && acct(where.signin)) addAccount(where.signin);     // a sign-in lapsed: "Sign in again"
   });
   galaxia.links.onOpen((form, values) => {
     const v = values || {};
