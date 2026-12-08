@@ -495,6 +495,7 @@ pictures blocked until "Show images"). Links open through Galaxia (galaxia.ui.li
         folded ? "" : el("span", { class: "ad" }, m.from && m.from.address ? `<${m.from.address}>` : ""),
         el("div", { class: "to" }, `to ${to || "—"}`)),
       folded ? el("span", { class: "snip" }, (m.text || "").replace(/\s+/g, " ").slice(0, 140)) : "",
+      folded && (m.attachments || []).some((a) => !a.inline) ? el("span", { class: "ic", title: (m.attachments || []).filter((a) => !a.inline).map((a) => a.name).join(", ") }, icon("clip", 13)) : "",
       el("span", { class: "t", title: new Date(m.date * 1000).toLocaleString() }, W.fullTime(m.date)));
     const node = el("article", { class: `msg${folded ? " folded" : ""}`, "data-mid": m.id, "aria-label": `Message from ${nameOf(m.from)}` }, head);
     if (folded) return node;
@@ -992,16 +993,19 @@ pictures blocked until "Show images"). Links open through Galaxia (galaxia.ui.li
     const box = el("div", { class: "ppl" });
     const input = el("input", { type: "text", "aria-label": label, autocomplete: "off", spellcheck: "false" });
     let sug = null, items = [], at = 0, timer = null;
+    // the chips drawn before the box's input, which is never moved (moving it would take its focus)
     const draw = () => {
-      const chips = C[key].map((p, i) => el("span", { class: `pchip${VALID.test(p.address) ? "" : " bad"}`, title: said(p) }, p.name || p.address,
-        el("button", { type: "button", class: "x", "aria-label": `Remove ${p.name || p.address}`, onclick: () => { C[key].splice(i, 1); changed(); draw(); input.focus(); } }, icon("x", 10))));
-      box.replaceChildren(...chips, input);
-      if (sug) box.append(sug);
+      if (input.parentNode !== box) box.append(input);
+      for (const n of [...box.childNodes]) if (n !== input && n !== sug) n.remove();
+      for (const [i, p] of C[key].entries()) box.insertBefore(el("span", { class: `pchip${VALID.test(p.address) ? "" : " bad"}`, title: said(p) }, p.name || p.address,
+        el("button", { type: "button", class: "x", "aria-label": `Remove ${p.name || p.address}`, onclick: () => { C[key].splice(i, 1); changed(); draw(); input.focus(); } }, icon("x", 10))), input);
+      if (sug && sug.parentNode !== box) box.append(sug);
     };
-    const commit = (p) => {
+    const commit = (p, focus = true) => {
       if (!p || !p.address) return;
       if (!C[key].some((x) => x.address === p.address)) C[key].push(p);
-      input.value = ""; closeSug(); changed(); draw(); input.focus();
+      input.value = ""; closeSug(); changed(); draw();
+      if (focus) input.focus();
     };
     const closeSug = () => { if (sug) sug.remove(); sug = null; items = []; };
     const showSug = async () => {
@@ -1013,6 +1017,7 @@ pictures blocked until "Show images"). Links open through Galaxia (galaxia.ui.li
       items = got.filter((c) => !C[key].some((x) => x.address === c.address)).slice(0, 6);
       at = 0;
       if (!items.length) { closeSug(); return; }
+      if (sug) sug.remove();
       sug = el("div", { class: "suggest", role: "listbox" }, items.map((c, k) => el("button", { type: "button", role: "option", "aria-selected": String(k === at),
         onmousedown: (e) => { e.preventDefault(); commit({ name: c.name, address: c.address }); } }, el("span", {}, c.name || c.address), c.name ? el("span", { class: "a" }, c.address) : "")));
       draw();
@@ -1033,7 +1038,11 @@ pictures blocked until "Show images"). Links open through Galaxia (galaxia.ui.li
         C[key].pop(); changed(); draw();
       } else if (e.key === "Escape" && sug) { e.preventDefault(); e.stopPropagation(); closeSug(); draw(); }
     });
-    input.addEventListener("blur", () => setTimeout(() => { if (input.value.trim() && document.activeElement !== input) commit(personOf(input.value)); closeSug(); }, 120));
+    input.addEventListener("blur", () => setTimeout(() => {
+      if (document.activeElement === input) return;
+      if (input.value.trim()) commit(personOf(input.value), false);
+      closeSug();
+    }, 150));
     input.addEventListener("paste", (e) => {
       const t = e.clipboardData && e.clipboardData.getData("text/plain");
       if (t && /[,;\n]/.test(t)) { e.preventDefault(); t.split(/[,;\n]+/).map(personOf).filter((p) => p.address).forEach((p) => { if (!C[key].some((x) => x.address === p.address)) C[key].push(p); }); changed(); draw(); }
@@ -1077,7 +1086,7 @@ pictures blocked until "Show images"). Links open through Galaxia (galaxia.ui.li
     const fileIn = el("input", { type: "file", multiple: true, hidden: true, onchange: (e) => upload([...e.target.files]) });
     const sendLabel = C.sendAt ? `Send ${W.short(new Date(C.sendAt * 1000))}` : "Send";
     parts.push(el("div", { class: "c-foot" },
-      el("button", { type: "button", class: "btn primary", onclick: () => sendCompose() }, icon("send", 13), sendLabel, el("kbd", {}, `${mac ? "⌘" : "Ctrl"}↵`)),
+      el("button", { type: "button", class: "btn primary", "aria-label": sendLabel, title: `${sendLabel} (${mac ? "⌘" : "Ctrl+"}Enter)`, onclick: () => sendCompose() }, icon("send", 13), sendLabel, el("kbd", {}, `${mac ? "⌘" : "Ctrl"}↵`)),
       iconBtn("clock", C.sendAt ? "Change when it sends" : "Send later", (e) => snoozePicker([], e.currentTarget, { send: true, onPick: (at) => { C.sendAt = at; drawCompose(); } }), { class: `icon-btn${C.sendAt ? " on" : ""}` }),
       iconBtn("bell", C.remind ? `Remind me if no reply in ${C.remind} day${C.remind === 1 ? "" : "s"}` : "Remind me if no reply", (e) => remindPop(e.currentTarget), { class: `icon-btn${C.remind ? " on" : ""}` }),
       iconBtn("clip", "Attach files", () => fileIn.click()), fileIn,
@@ -1547,6 +1556,7 @@ pictures blocked until "Show images"). Links open through Galaxia (galaxia.ui.li
   }
   let gPending = 0;
   document.addEventListener("keydown", (e) => {
+    if (e.defaultPrevented) return;                          // (taken already: the compose box's ⌘↵, a picker's keys)
     const mod = e.metaKey || e.ctrlKey;
     if (mod && !e.shiftKey && !e.altKey && e.key.toLowerCase() === "k") { e.preventDefault(); if ($("palette").hidden) openPalette(); return; }
     if (mod && e.key === "Enter" && S.compose) { e.preventDefault(); sendCompose(); return; }
@@ -1658,6 +1668,7 @@ pictures blocked until "Show images"). Links open through Galaxia (galaxia.ui.li
       case "settings": S.settings = x.settings; if (x.splits) S.splits = x.splits; drawBar(); drawList(); if (S.open) drawThread(); break;
       case "labels": S.labels = x.labels || []; drawNav(); break;
       case "agents": S.attached = x.attached || []; break;
+      case "reset": S.rows = []; S.drafts.clear(); S.held = []; S.undos = []; closeThread(false); reload(); break;
     }
     drawCompact();
   });

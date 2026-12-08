@@ -117,7 +117,8 @@ class SignIn:
                 self.send_header("Content-Length", str(len(body)))
                 self.end_headers()
                 self.wfile.write(body)
-                threading.Thread(target=me.stop, daemon=True).start()
+                if me.finished:                     # (a stray request, as one with the wrong state, leaves it waiting)
+                    threading.Thread(target=me.stop, daemon=True).start()
 
         self.server = http.server.ThreadingHTTPServer(("127.0.0.1", self.port), Handler)
         self.thread = threading.Thread(target=self.server.serve_forever, name="mail-sign-in", daemon=True)

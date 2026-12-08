@@ -282,6 +282,11 @@ def setup(galaxia, provider=None) -> "Mail":
     def sample_deliver(here, body):
         return app.sample_deliver(_object(body))
 
+    @galaxia.requests.post("sample/reset")
+    def sample_reset(here, body):
+        app.sample_reset()
+        return {"ok": True}
+
     app.start()
     return app
 
@@ -2189,6 +2194,26 @@ class Mail:
                                     thread_id=str(ask.get("thread") or ""))
         self.kick()
         return got
+
+
+    def sample_reset(self) -> None:
+        """The sample mailbox made again and everything Mail kept of it forgotten: its browser tests start each from
+        the same mailbox."""
+        if self.kind != "sample" or not hasattr(self.provider, "reset"):
+            raise Refused("Only the sample mailbox is made again.")
+        with self._sync_lock:
+            with self._lock:
+                for t in self._send_timers.values():
+                    t.cancel()
+                self._send_timers.clear()
+                self._queue, self._triaging, self._triage_at = [], {}, 0.0
+            self.provider.reset()
+            for table in ("threads", "ai", "snoozes", "reminders", "outbox", "drafts", "contacts", "searches",
+                          "images_ok", "activity", "asks", "told", "settings"):
+                self.store._do(f"DELETE FROM {table}")
+            self.labels, self.account = [], {}
+        self.sync(full=True)
+        self.tell_panels({"kind": "reset"})
 
 
 # -- helpers

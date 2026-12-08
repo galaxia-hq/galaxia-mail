@@ -412,6 +412,8 @@ class Sample(Provider):
                      page: str = "") -> Tuple[List[Tuple[str, str]], str]:
         with self.lock:
             want = set(labels)
+            if want & {"SPAM", "TRASH"}:
+                query = f"{query} in:anywhere".strip()          # (a label asked for: its threads, spam and trash too)
             match = _matcher(query, self._label_names())
             hits = []
             for t in self.state["threads"].values():
@@ -557,6 +559,16 @@ class Sample(Provider):
         if got is None:
             raise NotFoundError("no such attachment")
         return base64.b64decode(got)
+
+    def reset(self) -> None:
+        """The mailbox made again, as it was first made (now): what each browser test starts from."""
+        with self.lock:
+            self.state = {"v": 1, "made": time.time(), "threads": {}, "drafts": {}, "history": [],
+                          "version": self.state["version"] + 1, "n": 0, "labels": [list(x) for x in USER_LABELS],
+                          "files": {}}
+            self._seed()
+            self._save()
+            self._make_files()
 
     # -- for trying it and its tests: a new message arriving
 
