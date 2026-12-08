@@ -154,7 +154,8 @@ def for_agent(text: str, most: int = 0, menus: bool = True, bulk: bool = False) 
     if menus:
         lines = _menus(lines)
     if bulk:
-        lines = [ln for ln in lines if not BOILERPLATE.search(ln)]
+        lines = [_unboilered(ln) for ln in lines]
+        lines = [ln for ln in lines if ln is not None]
     out: list = []
     for ln in lines:
         if ln or (out and out[-1]):
@@ -165,6 +166,14 @@ def for_agent(text: str, most: int = 0, menus: bool = True, bulk: bool = False) 
         sp = cut.rfind(" ")
         s = (cut[:sp] if sp > most * 0.8 else cut).rstrip(" ,;:.-·") + "…"
     return s
+
+
+def _unboilered(ln: str) -> Optional[str]:
+    """A line of automated mail without its boilerplate sentences (None: nothing else in it)."""
+    if not ln or not BOILERPLATE.search(ln):
+        return ln
+    kept = [x for x in re.split(r"(?<=[.!?])\s+", ln) if not BOILERPLATE.search(x)]
+    return " ".join(kept) if kept else None
 
 
 def _short(ln: str) -> bool:

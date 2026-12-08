@@ -90,6 +90,8 @@ class QuotingTest(unittest.TestCase):
         self.assertTrue(mine.endswith("Thanks,\nRina"), mine)            # (the signature, after "--", left out)
         self.assertIn("docs.example.com/document/d/…/edit", mine)
         self.assertEqual(for_agent("Yes, Thursday.\n\nSent from my iPhone"), "Yes, Thursday.")
+        self.assertEqual(for_agent("Up to 40% off coats. Unsubscribe: https://x.example/u?t=1", bulk=True),
+                         "Up to 40% off coats.")                       # (the boilerplate sentence, not the line)
         self.assertEqual(for_agent("می‌خواهم 👨‍👩‍👧"), "می‌خواهم 👨‍👩‍👧")
 
     def test_automated_mail_and_the_quote_marks(self):
