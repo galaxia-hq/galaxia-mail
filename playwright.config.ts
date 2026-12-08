@@ -4,16 +4,25 @@
 // (default python3); GALAXIA_E2E_PORT: the platform's port. The mail is the sample mailbox (GALAXIA_MAIL_PROVIDER), and
 // the app's own agent is held (GALAXIA_MAIL_AGENT): the tests answer its asks with its tools, as the agent would.
 // A second platform, at the next port, runs Mail on Google with no account signed in, for its sign-in screen
-// (setup.spec.ts, the "-setup" projects): nothing there reaches Google (the client the test pastes names made-up
-// addresses).
+// (setup.spec.ts, the "-setup" projects): nothing there reaches Google (the clients the tests use name made-up
+// addresses). Its home and the folder it reads as the user's Downloads are made here, once, and named to the tests in
+// MAIL_E2E_SETUP (<it>/home, <it>/downloads): the tests put client files and the shared sign-in's files there.
 import { defineConfig, devices } from "@playwright/test";
 import { execFileSync } from "node:child_process";
+import { mkdirSync, mkdtempSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 
 const PYTHON = process.env.GALAXIA_PYTHON || "python3";
 const PORT = Number(process.env.GALAXIA_E2E_PORT || 47941);
 process.env.GALAXIA_MAIL_PROVIDER = "sample"; // (its process's: never a real Google account)
 process.env.GALAXIA_MAIL_AGENT = "hold";
 delete process.env.GALAXIA_MAIL_GOOGLE_API;
+if (!process.env.MAIL_E2E_SETUP) {                // (the runner's: its workers are given the same, in their environment)
+  process.env.MAIL_E2E_SETUP = mkdtempSync(join(tmpdir(), "mail-e2e-"));
+  mkdirSync(join(process.env.MAIL_E2E_SETUP, "downloads"));
+}
+process.env.GALAXIA_GOOGLE_DOWNLOADS = join(process.env.MAIL_E2E_SETUP, "downloads");   // (never the user's own)
 execFileSync(PYTHON, ["-m", "galaxia.testing.e2e_path", "--link", "e2e/galaxia"]);
 
 const USE = {
@@ -60,7 +69,7 @@ export default defineConfig({
       stderr: "pipe",
     },
     {
-      command: `${PYTHON} -m galaxia.testing.serve --app . --port ${PORT + 1}`,
+      command: `${PYTHON} -m galaxia.testing.serve --app . --port ${PORT + 1} --home ${join(process.env.MAIL_E2E_SETUP, "home")}`,
       url: `http://127.0.0.1:${PORT + 1}/api/home`,
       env: { ...(process.env as Record<string, string>), GALAXIA_MAIL_PROVIDER: "google" },
       reuseExistingServer: false,

@@ -1678,7 +1678,7 @@ pictures blocked until "Show images"). Links open through Galaxia (galaxia.ui.li
       const box = el("div", { id: "google-setup" });
       const said = S.setup.sign_error || (!S.setup.google_ready ? "Google's sign-in libraries aren't installed for Mail. Reinstall the app from Galaxia's Apps page." : "");
       window.GoogleSetup.draw(box, { app: "Mail", google: S.setup.google, signing: S.setup.signing_in, error: said, post,
-        signIn: googleSignIn, open: openUrl, manual: MANUAL,
+        signIn: googleSignIn, open: openUrl, openLinks: openUrl, manual: MANUAL,
         lead: "Mail signs in to Google with a client of your own, so your mail goes straight from Google to this computer. You make it once in Google Cloud; Calendar uses it too." });
       return el("div", { class: "scr" }, el("div", { style: "display:flex;align-items:center;gap:8px" }, el("h2", {}, "Connect Gmail")), box);
     }

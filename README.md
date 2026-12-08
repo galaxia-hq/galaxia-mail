@@ -42,23 +42,49 @@ means it. New mail can be told to them as it arrives (Settings: important only, 
 
 ## Connect Gmail
 
-Mail uses your own Google Cloud OAuth client, so your mail goes from Google to your computer and nowhere else. The
-panel walks you through it:
+Mail signs in to Google with an OAuth client of your own, so your mail goes from Google to your computer and nowhere
+else. Mail and Calendar share the client and the sign-in: you set it up once, and an account you connect in one app
+connects in the other. What you do yourself is only what Google needs a person for: log in to Google, tick Google's
+"I agree" box, and click Allow.
 
-1. Make a project in the [Google Cloud console](https://console.cloud.google.com/projectcreate).
-2. Turn on the [Gmail API](https://console.cloud.google.com/apis/library/gmail.googleapis.com).
-3. Set up the consent screen: External; add yourself as a test user, or publish the app for your own use.
-4. [Create an OAuth client](https://console.cloud.google.com/auth/clients/create) of type "Desktop app" and download
-   its JSON.
-5. Paste the JSON into the panel (or drop the file) and click "Sign in with Google".
+The setup screen first uses what is there:
 
-To add another account, open Settings → Accounts → Add an account and sign in with it (add it as a test user on the
-consent screen first, unless the app is published). The client is kept once; each account keeps its own sign-in.
+- **A client both apps share already:** "Sign in with Google".
+- **A Google client file in your downloads** (Google names it `client_secret_….json`; any name works, as long as it
+  is a Desktop app client): "Use it" keeps it and opens Google's sign-in. Mail looks in the Galaxia Browser's
+  downloads and in `~/Downloads`, reading only small `.json` files there. It deletes the Browser's copy once it is
+  kept, and never changes anything in your own Downloads.
+- **Otherwise, "Set it up for me":** Mail's agent makes the client in the Galaxia Browser of its task. It creates a
+  new Google Cloud project, turns on the Gmail and Calendar APIs, sets up the consent screen and publishes it, then
+  creates a Desktop app client and downloads it. The screen shows each step, and says when it's your turn: log in to
+  Google, then tick "I agree". If Google won't publish the app, the screen asks for your addresses to add as test
+  users. Mail takes the downloaded client by itself. The agent never types a password, never ticks Google's box, and
+  never reads the client's secret. Cancel stops it. If the task has no Browser, the screen asks you to add one.
+- **"Use another client"** (folded): the console's steps by hand, and a box to paste the client's JSON or drop its
+  file.
 
-Mail asks for `gmail.modify`, `gmail.compose` and `gmail.send`. The client and each account's refresh token are kept
-in the app's data folder (`credentials.json`, readable by you only). Removing an account deletes its token and what Mail
-keeps of its mail; removing the last one deletes the file. The same client works for the
-Calendar app.
+An account signed in from Calendar shows up in Mail by itself. One Calendar signed in before Mail asked for Gmail
+shows as "Connect <address>": one click, and Google adds Mail's access. To add another account, open Settings →
+Accounts → Add an account.
+
+**Where it's kept:** the shared sign-in is in the Galaxia home, in `google/`, a folder readable by you only:
+
+- `client.json`: the client.
+- `apps.json`: each app's scopes.
+- `accounts/<address>.json`: one per account, with its refresh token, the scopes Google granted, and the apps using
+  it.
+
+Each sign-in asks for every app's scopes; Mail's are `gmail.modify`, `gmail.compose` and `gmail.send`. Each app
+refreshes its own access tokens, in memory.
+
+**Removing an account** deletes what Mail keeps of its mail. Its Google sign-in is turned off (revoked) only when no
+other app uses it, and the client is deleted with the last account. Mail never takes an account you removed back by
+itself.
+
+**A sign-in that lapses** (revoked, or expired) is notified once; the notification opens "Sign in again".
+
+**Moving in:** a Mail that kept its own sign-in (`credentials.json` in its data folder) moves it into the shared
+folder on its first start, and keeps the old file as `credentials.moved.json`.
 
 ## Install
 

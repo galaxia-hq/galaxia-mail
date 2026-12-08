@@ -1095,6 +1095,8 @@ class Mail:
                         self._keep(kept)
                 if not self.accounts:
                     _remove(os.path.join(self.folder, MOVED))
+                    if self.shared is not None:              # (the client too, once no app has an account)
+                        self.shared.forget_client()
                 gone = set(self.store.drop_account(a.key))
                 self._queue = [t for t in self._queue if t not in gone]
                 for tid in gone:

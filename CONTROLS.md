@@ -135,7 +135,8 @@ with several accounts, or to fix a control that couldn't work).
 | Accounts: its colour (8 swatches) | Its dot everywhere | acc | new |
 | Accounts: its signature | Added to what is sent from it | acc | new (was one signature for all) |
 | Accounts: Make default | New messages from it | acc | new |
-| Accounts: Remove (asked first: Remove, Cancel) | Forget its sign-in and its mail here | acc | new (the old "Disconnect"; removing the last one signs out of Mail) |
+| Accounts: Remove (asked first: Remove, Cancel) | Forget its mail here and stop using its sign-in; the confirm says whether Calendar still uses it, or that it is turned off | acc, Python (test_shared_signin) | new (the old "Disconnect"; removing the last one signs out of Mail) |
+| Accounts: Connect <address> (an account Calendar signed in without Mail's access) | Google's consent page for it | Python (test_shared_signin) | new |
 | Accounts: Sign in again (an account signed out) | Google's sign-in for it | Python (test_accounts) | new |
 | Accounts: Add an account / Add a sample account | Google's sign-in (the client kept) / a made-up account | acc, setup | new |
 | Splits: name, takes mail by, which mail, Add; Remove | A split of one's own | set | works |
@@ -149,15 +150,31 @@ with several accounts, or to fix a control that couldn't work).
 ## Sign-in (Mail on Google, no account)
 
 With no account, the panel shows only what can work: the folders' button, Settings and this screen (fixed: the split
-tabs, the folders, Compose, Search and Ask AI were there, empty, and took the screen away).
+tabs, the folders, Compose, Search and Ask AI were there, empty, and took the screen away). The screen is shared with
+Calendar (`panel/google-setup.js`); what it shows depends on what is there.
 
 | Control | What it should do | How | Result |
 |---|---|---|---|
-| The console's links (New project, Gmail API, Google Auth Platform, Create client) | Open in a tab of their own | setup | works |
+| Set it up for me (no client found) | Mail's agent asked to make the client in the Browser; the steps shown, the first one going | setup, Python (test_shared_signin, test_google_home) | new |
+| The steps (Browser ready … Save the client) | Each marked done, going, your turn, or failed, as the agent reports them (mail_setup) | setup | new |
+| "Your turn in the Browser: log in to Google." / "… tick “I agree”, then Continue and Create." | Said while the agent waits for the user | setup | new |
+| "Using <account> in the Browser." | The Google account the console uses | setup | new |
+| Your Google addresses, Send (Enter) (publishing refused) | Checked; sent to the agent as test users | setup, Python | new |
+| Client ready (the downloaded client picked up) | "✓ Client ready", then Sign in with Google; the Browser's copy deleted | setup, Python | new |
+| Cancel | The agent stopped (its turn interrupted, its reports answered "cancelled"); "Cancelled" said | setup, Python | new |
+| No Browser in this task | Said, with Try again and Do it yourself | setup | new |
+| Try again | Set it up for me again | setup | new |
+| Do it yourself | The progress put away; "Use another client" opened | setup | new |
+| Use it (a client found in the downloads: "Use the Google client in Downloads/<name>?") | Kept as the shared client, Google's sign-in opened with it; the user's Downloads file left as it was | setup, Python | new |
+| Sign in with Google (the shared client kept) | Google's consent page in a tab, asking for Mail's and Calendar's scopes; "Waiting for Google" said | setup, Python | new (was: paste the JSON every time) |
+| Connect <address> (an account Calendar signed in without Mail's access) | Google's consent page for it (its address offered first), asking for both apps' scopes | setup, Python | new |
+| Use another client (folded) | The console's steps and the JSON box | setup | new (the JSON box moved here) |
+| The console's links (Make a project, Gmail API, Consent screen, Create client) | Open in a tab of their own | setup | works |
 | The client JSON (pasted, or a file dropped) | Checked: a Desktop app client | setup | works |
-| Sign in with Google | Google's consent page in a tab; "Waiting for Google" said beside it | setup, Python | fixed: it opened a blank tab first, left blank where the page opens links; and it turned into "Waiting for Google…" for ten minutes, so a tab closed by mistake couldn't be signed in again |
+| Sign in with this client | Kept as the shared client; Google's consent page in a tab | setup, Python | works (was "Sign in with Google") |
 | Use a different OAuth client (adding an account) | The JSON box | not in a browser test: it needs a Google account signed in | new |
 | Back (adding an account) | Settings | not in a browser test: as above | new |
+| A notification "Mail: sign in again" (a sign-in lapsed) | Opens the panel at that account's "Sign in again" | Python (the notification and its `where`); the panel's opening: not in a browser test | new |
 
 ## Keys (focus not in a text field; a focused button keeps Tab, Enter and Space)
 
