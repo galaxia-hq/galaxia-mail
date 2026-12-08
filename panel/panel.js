@@ -1728,6 +1728,28 @@ pictures blocked until "Show images"). Links open through Galaxia (galaxia.ui.li
     showScreen(() => setupScreen(again));
   }
 
+  // "Also sort older mail": new mail is always sorted; this sorts a period of the inbox from before, in the
+  // background, after new mail -- its cost said beside it (one AI request per 25 conversations), and how far it is
+  const OLDER = [["off", "Off"], ["week", "Last week"], ["2weeks", "Last 2 weeks"], ["month", "Last month"], ["all", "Everything in the inbox"]];
+  function olderRow(s, setRow, sel, save) {
+    return el("div", { class: "older" },
+      setRow("Also sort older mail", "New mail is always sorted. This sorts the inbox from before too, a batch at a time: one AI request per 25 conversations.",
+        sel(s.sort_older || "off", OLDER, (v) => save({ sort_older: v }), "Also sort older mail")),
+      olderLine());
+  }
+  function olderLine() {
+    const o = S.older || {};
+    const plural = (n, w) => `${n} ${w}${n === 1 ? "" : "s"}`;
+    let text = "";
+    if (o.period && o.period !== "off") {
+      if (o.listing) text = "Counting the conversations to sort…";
+      else if (!o.total) text = "Nothing to sort in that period.";
+      else if (o.done >= o.total) text = `Older mail sorted: ${plural(o.total, "conversation")}.`;
+      else text = `Sorting older mail: ${o.done} of ${o.total} · about ${plural(o.requests, "AI request")} to go`;
+    }
+    return el("div", { id: "older-progress", class: "d older-line", role: "status", "aria-live": "polite", hidden: !text }, text);
+  }
+
   function showSettings(focus) { removing = ""; showScreen(() => settingsScreen(focus)); }
   function settingsScreen(focus) {
     const s = S.settings;
@@ -1753,11 +1775,13 @@ pictures blocked until "Show images"). Links open through Galaxia (galaxia.ui.li
         if (!name.value.trim() || !value.value.trim()) { toast("A split needs a name and which mail it takes."); return; }
         save({ splits: [...mine, { name: name.value.trim(), kind: kind.value, value: value.value.trim() }] });
       } }, "Add")));
+    const sel = (val, opts, fn, label) => { const x = el("select", { "aria-label": label }, opts.map(([v, t]) => el("option", { value: String(v), ...(String(v) === String(val) ? { selected: true } : {}) }, t))); x.addEventListener("change", () => fn(x.value)); return x; };
     const ai = s.ai || {};
     const aiRowSet = (k, label, desc) => setRow(label, desc, sw(ai[k], label, () => save({ ai: { [k]: !ai[k] } })));
     const aiCard = el("div", { class: "card" }, el("h3", { class: "with-mark" }, gx(18), "AI"),
       el("p", { class: "d", style: "color:var(--muted);font-size:12px" }, "Mail's own agent does this work, in batches, a few minutes apart. It drafts; it never sends."),
       aiRowSet("labels", "Sort into splits and mark", "Important, Other, News, Notifications; Needs reply, Waiting, Meeting, FYI"),
+      olderRow(s, setRow, sel, save),
       aiRowSet("summaries", "Summaries", "A one-line summary above each thread"),
       setRow("Summaries in the list", "In place of the first words of the message", sw(s.summary_in_list, "Summaries in the list", () => save({ summary_in_list: !s.summary_in_list }))),
       aiRowSet("replies", "Instant replies", "2–3 short replies for threads that need one"),
@@ -1765,7 +1789,6 @@ pictures blocked until "Show images"). Links open through Galaxia (galaxia.ui.li
       aiRowSet("ask", "Ask AI", "Questions about your mail, from ⌘K or ?"),
       aiRowSet("autodrafts", "Follow-up drafts", "A draft when no one replied to a “Remind me”"),
       S.setup && S.setup.ai_error ? el("div", { class: "err" }, S.setup.ai_error) : "");
-    const sel = (val, opts, fn, label) => { const x = el("select", { "aria-label": label }, opts.map(([v, t]) => el("option", { value: String(v), ...(String(v) === String(val) ? { selected: true } : {}) }, t))); x.addEventListener("change", () => fn(x.value)); return x; };
     const vipIn = el("input", { type: "text", placeholder: "Add an address", "aria-label": "Add a VIP", style: "height:28px;border-radius:7px;border:1px solid var(--ring);background:var(--surface);padding:0 8px" });
     vipIn.addEventListener("keydown", (e) => { if (e.key === "Enter" && vipIn.value.trim()) { e.preventDefault(); save({ vips: [...(s.vips || []), vipIn.value.trim()] }); } });
     const general = el("div", { class: "card" }, el("h3", {}, "Sending and agents"),
@@ -1968,6 +1991,7 @@ pictures blocked until "Show images"). Links open through Galaxia (galaxia.ui.li
       }
       case "new": drawBar(); drawNav(); if (isSplit(S.view) || S.view === "inbox") loadList({ cachedOnly: true }); if (S.open === x.thread) openThread(S.open, { keep: true }); break;
       case "triaging": S.triaging = new Set(x.threads || []); drawList(); if (S.open) drawThread(); break;
+      case "older": { S.older = x.older || null; const n = document.getElementById("older-progress"); if (n) n.replaceWith(olderLine()); break; }
       case "draft": {
         const d = x.draft;
         if (d.status === "pending" || d.status === "sending") S.drafts.set(d.id, d); else S.drafts.delete(d.id);
@@ -2055,6 +2079,7 @@ pictures blocked until "Show images"). Links open through Galaxia (galaxia.ui.li
     S.held = got.held || [];
     S.searches = got.searches || [];
     S.triaging = new Set(got.triaging || []);
+    S.older = got.older || null;
     drawBar(); drawNav();
     if (S.setup.provider !== "sample" && !S.accounts.length) { showScreen(setupScreen); return; }
     if (!S.accounts.length) { showSettings("accounts"); return; }      // (the sample, every account removed)

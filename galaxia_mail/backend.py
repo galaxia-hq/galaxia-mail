@@ -99,7 +99,14 @@ INVERSE = {"done": "inbox", "inbox": "done", "trash": "untrash", "untrash": "tra
 SYSTEM_SHOWN = {"INBOX": "Inbox", "SENT": "Sent", "DRAFT": "Drafts", "SPAM": "Spam", "TRASH": "Trash",
                 "STARRED": "Starred", "IMPORTANT": "Important", "UNREAD": "Unread"}
 DEFAULTS = {"ai": {f: True for f in AI_FEATURES}, "summary_in_list": True, "tell_agents": "important",
-            "undo_seconds": 10, "signature": "", "vips": [], "images": "ask", "splits": [], "notify": True}
+            "undo_seconds": 10, "signature": "", "vips": [], "images": "ask", "splits": [], "notify": True,
+            "sort_older": "off"}
+# ("sort_older": "Also sort older mail". The AI sorts new mail: mail newer than when it started on an account. This
+#  sorts the inbox of a period before that too, in the background, after new mail: OLDER.)
+OLDER = {"off": 0, "week": 7, "2weeks": 14, "month": 30, "all": -1}   # its periods, in days (-1: the whole inbox)
+OLDER_PAGE = 500               # thread ids listed per call, a period's inbox listed a page each tick
+OLDER_AHEAD = 50               # the older threads to sort kept fetched ahead of the batches ...
+OLDER_FETCH = 5                # ... at most this many fetched each tick
 # ("signature": the default account's, as a setting; each account has its own: account/update)
 
 
@@ -363,6 +370,8 @@ class Mail:
         self._triaging: Dict[str, float] = {}             # threads in the batch out with the agent -> when asked
         self._triage_tries: Dict[str, int] = {}           # how often each was asked (an unanswered batch: once more)
         self._triage_upto: Dict[str, str] = {}            # each thread asked: the newest message the agent was shown
+        self._older_began = False                         # (sort_older looked at since this start)
+        self._older_left = 0                              # older threads still to sort (sort_older), as last counted
         self._triage_at = 0.0
         self._started_at = time.time()
         self._outbox: List[list] = []                     # messages to the agent its terminal couldn't take
@@ -1191,7 +1200,7 @@ class Mail:
                 "splits": self.splits(), "counts": self.counts(), "drafts": [self._shown(d) for d in
                                                                              self.store.drafts()],
                 "activity": self.store.activity(10), "held": self.store.holding("undo"),
-                "searches": self.store.searches(), "triaging": list(self._triaging)}
+                "searches": self.store.searches(), "triaging": list(self._triaging), "older": self.older_state()}
 
     def list_view(self, view: str, fresh: bool = False, most: int = 100, account=None) -> dict:
         """A list's rows: `split:<id>` (the inbox's split), a folder (FOLDERS), `label:<account>/<id>` (or
@@ -1707,6 +1716,7 @@ class Mail:
         for h in self.store.holding():
             if h["at"] <= now and h["id"] not in self._send_timers:
                 self._send_held(h["id"])
+        self._older_step()
         self._triage_due(now)
 
     def _wake_snooze(self, tid: str) -> None:
@@ -2143,16 +2153,32 @@ class Mail:
         pass
 
     def _queue_untriaged(self) -> None:
-        """The inbox's newest threads not sorted up to their newest message, queued -- not one already queued or out
-        with the agent (an account's first sync while a batch is out queued that batch again: sorted twice)."""
+        """New mail in the inbox not sorted up to its newest message, queued: threads whose newest message is newer
+        than when the AI started on their account (_since) -- older mail only if the user asks (sort_older) -- and
+        not one already queued or out with the agent (an account's first sync while a batch was out queued that
+        batch again: sorted twice)."""
         if not any(self._settings()["ai"].get(f) for f in ("summaries", "labels", "replies")):
             return
         ais = self.store.ais()
-        for t in self.store.threads_with("INBOX", without=("SPAM", "TRASH"), most=TRIAGE_MOST):
+        for t in self.store.threads_with("INBOX", without=("SPAM", "TRASH"), most=FIRST_FILL):
             if t["id"] in self._queue or t["id"] in self._triaging:
+                continue
+            if _last(t) < self._since(t.get("account") or self.store.account_of(t["id"]) or ""):
                 continue
             if not self._sorted(t, ais):
                 self._queue.append(t["id"])
+
+    def _since(self, key: str) -> float:
+        """When the AI started sorting account `key`'s mail: what's newer is new mail, sorted as it comes; what's
+        older, only if the user asks (sort_older). Kept from the first time it's asked -- the account's first sync,
+        or the first look after an update -- so the inbox there at sign-in isn't sorted. (A sample account: 0, its
+        made-up mail is all new to it.)"""
+        k = f"sort_since:{key}"
+        got = self.store.setting(k)
+        if got is None:
+            got = 0.0 if self.kind == "sample" else time.time()
+            self.store.set_setting(k, got)
+        return float(got)
 
     def _sorted(self, t: dict, ais: Optional[Dict[str, dict]] = None) -> bool:
         """Whether the AI has sorted `t` up to its newest message."""
@@ -2169,7 +2195,8 @@ class Mail:
             self._triaging = {}
             self._queue = late + [t for t in self._queue if t not in late]
             self.tell_panels({"kind": "triaging", "threads": []})
-        if not any(settings["ai"].get(f) for f in ("summaries", "labels", "replies")) or not self._queue:
+        if not any(settings["ai"].get(f) for f in ("summaries", "labels", "replies")) or \
+                not (self._queue or self._older_left > 0):
             return
         if self._triaging and now - min(self._triaging.values()) < TRIAGE_STALE:
             return
@@ -2184,6 +2211,8 @@ class Mail:
             t = self.store.thread(tid)
             if t is not None and "INBOX" in _labels(t) and not self._sorted(t, ais):
                 batch.append(t)                           # (one sorted since it was queued isn't asked again)
+        if len(batch) < TRIAGE_MOST and self._older_left > 0:
+            batch += self._older_batch(TRIAGE_MOST - len(batch), ais, {t["id"] for t in batch})   # (after new mail)
         if not batch:
             return
         text = self._triage_message(batch)
@@ -2197,6 +2226,181 @@ class Mail:
             self.tell_panels({"kind": "triaging", "threads": list(self._triaging)})
         else:
             self._queue = [t["id"] for t in batch] + self._queue
+
+    # -- "Also sort older mail" (sort_older): a period's inbox listed (a page a tick), its unsorted threads fetched
+    #    ahead (a few a tick), and sorted in the usual batches after new mail, newest first. Kept across restarts
+    #    (the "older" setting: the period, the threads listed); a listing a restart cut short starts again.
+
+    def _older(self) -> dict:
+        got = self.store.setting("older") or {}
+        return {"period": got.get("period") or "off", "listed": bool(got.get("listed")),
+                "items": [list(x) for x in got.get("items") or []], "lists": got.get("lists") or {},
+                "pages": got.get("pages") or {}, "from": int(got.get("from") or 0)}
+
+    def _older_reset(self, period: str, tell: bool = True) -> None:
+        """The older mail to sort, made again for `period` (off: none): listed from the start. What's sorted
+        already stays sorted, and isn't asked again."""
+        with self._lock:
+            self.store.set_setting("older", {"period": period, "listed": period == "off", "items": [], "lists": {},
+                                             "pages": {}, "from": 0})
+            self._older_left = 0
+        if tell:
+            self.tell_panels({"kind": "older", "older": self.older_state()})
+
+    def _older_step(self) -> None:
+        """One tick's work on the older mail: a page of its listing, or a few of its threads fetched ahead."""
+        if not self._older_began:
+            self._older_began = True
+            for key in self.accounts:
+                self._since(key)
+            self._queue_untriaged()                       # (new mail a restart left unsorted)
+            st = self._older()
+            if st["period"] != self._settings()["sort_older"] or not st["listed"]:
+                self._older_reset(self._settings()["sort_older"], tell=False)
+            self._older_count()
+        if not any(self._settings()["ai"].get(f) for f in ("summaries", "labels", "replies")):
+            return
+        st = self._older()
+        if st["period"] == "off":
+            return
+        if not st["listed"]:
+            self._older_list(st)
+        else:
+            self._older_fetch(st)
+
+    def _older_list(self, st: dict) -> None:
+        """A page of each account's inbox of the period (newest first); all listed: the threads to sort, the
+        accounts' taken in turn."""
+        days = OLDER[st["period"]]
+        query = f"newer_than:{days}d" if days > 0 else ""
+        for a in self._connected():
+            page = st["pages"].get(a.key, "")
+            if page is None:
+                continue                                  # (this account listed)
+            try:
+                got, nxt = a.provider.list_threads(query, ["INBOX"], OLDER_PAGE, page=page)
+            except ProviderError as exc:
+                self._fail(a, exc)
+                return
+            with self._lock:
+                cur = self._older()
+                if cur["period"] != st["period"] or cur["listed"] or cur["pages"].get(a.key, "") != page:
+                    return                                # (the period changed meanwhile)
+                cur["lists"].setdefault(a.key, []).extend(tid for tid, _ in got)
+                cur["pages"][a.key] = nxt or None
+                self.store.set_setting("older", cur)
+                st = cur
+        if any(st["pages"].get(a.key, "") is not None for a in self._connected()):
+            return                                        # (more pages: the next tick)
+        lists = [[(tid, key) for tid in tids] for key, tids in st["lists"].items()]
+        items, seen = [], set()
+        for i in range(max((len(x) for x in lists), default=0)):   # (the accounts' newest first, taken in turn)
+            for x in lists:
+                if i < len(x) and x[i][0] not in seen:
+                    seen.add(x[i][0])
+                    items.append(list(x[i]))
+        with self._lock:
+            if self._older()["period"] != st["period"]:
+                return
+            st.update(listed=True, items=items, lists={}, pages={}, **{"from": 0})
+            self.store.set_setting("older", st)
+        self._older_count(tell=True)
+
+    def _older_fetch(self, st: dict) -> None:
+        """The next older threads to sort, fetched where they aren't kept: OLDER_FETCH at most, OLDER_AHEAD ahead."""
+        ais, ahead, fetched, gone = self.store.ais(), 0, 0, []
+        for tid, key in st["items"][st["from"]:]:
+            if ahead >= OLDER_AHEAD or fetched >= OLDER_FETCH:
+                break
+            t = self.store.thread(tid)
+            if t is not None:
+                if "INBOX" in _labels(t) and not self._sorted(t, ais):
+                    ahead += 1
+                continue
+            a = self.accounts.get(key)
+            if a is None or a.provider is None:
+                continue
+            try:
+                if not self._refetch(a, tid, live=False):
+                    gone.append(tid)
+            except ProviderError as exc:
+                self._fail(a, exc)
+                break
+            fetched += 1
+            ahead += 1
+        if gone:
+            with self._lock:
+                st = self._older()
+                st["items"] = [x for x in st["items"] if x[0] not in gone]
+                self.store.set_setting("older", st)
+            self._older_count(tell=True)
+
+    def _older_batch(self, most: int, ais: Dict[str, dict], taken: set) -> List[dict]:
+        """Up to `most` older threads to sort, newest first: kept already, in the inbox, not sorted, not queued or
+        out with the agent. Those no longer in the inbox leave the list; the sorted ones at its head are skipped from
+        then on."""
+        with self._lock:
+            out, dropped = self._older_take(most, ais, taken)
+        if dropped:
+            self._older_count(tell=True)                  # (fewer to sort: how far it is, said again)
+        return out
+
+    def _older_take(self, most: int, ais: Dict[str, dict], taken: set) -> Tuple[List[dict], bool]:
+        st = self._older()
+        out: List[dict] = []
+        gone: List[str] = []
+        head = True
+        for i in range(st["from"], len(st["items"])):
+            if len(out) >= most:
+                break
+            tid = st["items"][i][0]
+            if tid in taken or tid in self._triaging or tid in self._queue:
+                head = False
+                continue
+            t = self.store.thread(tid)
+            if t is None:
+                head = False                              # (not fetched yet: _older_fetch)
+                continue
+            if "INBOX" not in _labels(t):
+                gone.append(tid)
+            elif self._sorted(t, ais):
+                if head:
+                    st["from"] = i + 1
+            else:
+                out.append(t)
+                head = False
+        if gone:
+            st["items"] = [x for x in st["items"] if x[0] not in gone]
+            st["from"] = min(st["from"], len(st["items"]))
+        self.store.set_setting("older", st)
+        return out, bool(gone)
+
+    def _older_count(self, tell: bool = False) -> dict:
+        """How far the older mail is: {total, done} (each listed thread sorted up to its newest message, or sorted
+        and not kept to say otherwise), and _older_left."""
+        st, ais = self._older(), self.store.ais()
+        done = 0
+        for tid, _ in st["items"]:
+            if tid in ais:
+                t = self.store.thread(tid)
+                done += t is None or self._sorted(t, ais)
+        self._older_left = len(st["items"]) - done if st["listed"] and st["period"] != "off" else 0
+        got = {"total": len(st["items"]), "done": done}
+        if tell:
+            self.tell_panels({"kind": "older", "older": self.older_state(got)})
+        return got
+
+    def older_state(self, counted: Optional[dict] = None) -> dict:
+        """What the panel says of the older mail: {period, listing, total, done, requests} (requests: the AI's, one
+        per TRIAGE_MOST threads left)."""
+        st = self._older()
+        if counted is None and st["listed"] and not self._older_began:
+            counted = self._older_count()
+        c = counted or ({"total": len(st["items"]), "done": len(st["items"]) - self._older_left} if st["listed"]
+                        else {"total": 0, "done": 0})
+        left = max(0, c["total"] - c["done"])
+        return {"period": st["period"], "listing": not st["listed"], "total": c["total"], "done": c["done"],
+                "requests": -(-left // TRIAGE_MOST)}
 
     def _triage_message(self, batch: List[dict]) -> str:
         s = self._settings()
@@ -2281,6 +2485,8 @@ class Mail:
                     self._tell_new(t, last)
         if unknown and not done:
             raise Invalid(f"mail_triage: no thread {', '.join(unknown)}")
+        if self._older()["period"] != "off":
+            self._older_count(tell=True)
         self.tell_panels({"kind": "threads", "rows": self.rows(self.store.threads(done)), "counts": self.counts(),
                           "triaged": done})
         return f"Sorted {len(done)} thread{'s' if len(done) != 1 else ''}." + \
@@ -2846,6 +3052,11 @@ class Mail:
             if ask["tell_agents"] not in TELL:
                 raise Invalid(f"tell_agents: one of {', '.join(TELL)}")
             s["tell_agents"] = ask["tell_agents"]
+        if "sort_older" in ask:
+            if ask["sort_older"] not in OLDER:
+                raise Invalid(f"sort_older: one of {', '.join(OLDER)}")
+            older = ask["sort_older"] != s["sort_older"]
+            s["sort_older"] = ask["sort_older"]
         if "undo_seconds" in ask:
             if ask["undo_seconds"] not in UNDO_CHOICES:
                 raise Invalid(f"undo_seconds: one of {', '.join(map(str, UNDO_CHOICES))}")
@@ -2887,6 +3098,8 @@ class Mail:
                 splits.append({"id": sid, "name": name[:30], "kind": kind, "value": value[:300]})
             s["splits"] = splits
         self.store.set_setting("settings", s)
+        if "sort_older" in ask and older:
+            self._older_reset(s["sort_older"])            # (listed again for the new period; what's sorted stays)
         if "splits" in ask:
             try:
                 with self._sync_lock:
@@ -2924,6 +3137,7 @@ class Mail:
                 self._send_timers.clear()
                 self._queue, self._triaging, self._triage_at = [], {}, 0.0
                 self._triage_upto = {}
+                self._older_began, self._older_left = False, 0
                 for a in self.accounts.values():
                     if a.provider is not None:
                         if hasattr(a.provider, "forget"):
