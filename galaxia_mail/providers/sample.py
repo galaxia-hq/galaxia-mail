@@ -1,8 +1,10 @@
-"""A made-up mailbox, rich enough to show every feature: people at made-up companies (example domains), threads in
+"""Made-up mailboxes, rich enough to show every feature: people at made-up companies (example domains), threads in
 each split, newsletters with remote images, a flight and a hotel, attachments (a PDF, pictures), starred, sent,
-drafts, spam and trash -- dated relative to when it was first made ("now"). What the app does to it (archive, star,
-send, drafts) is kept in the app's data folder (sample.json), so it stays across restarts. Never offered by the real
-panel: GALAXIA_MAIL_PROVIDER=sample chooses it, for a scratch platform and the app's tests."""
+drafts, spam and trash -- dated relative to when each was first made ("now"). Three boxes, one per account (BOXES):
+"work" (the richest; a second address, hiring@, to send from), "personal", and "side" (a small one, for trying "Add
+account"). What the app does to a box (archive, star, send, drafts) is kept in the app's data folder (sample.json,
+sample-<box>.json), so it stays across restarts. Never offered by the real panel: GALAXIA_MAIL_PROVIDER=sample chooses
+it, for a scratch platform and the app's tests."""
 
 import base64
 import datetime
@@ -20,7 +22,10 @@ from typing import Dict, Iterable, List, Optional, Tuple
 from galaxia_mail.mime import html_to_text, people, person
 from galaxia_mail.providers.base import HistoryGone, NotFoundError, Provider
 
-ME = {"name": "Jordan Lee", "address": "jordan@example.com"}
+ME = {"name": "Jordan Lee", "address": "jordan@northwind.example"}
+HIRING = {"name": "Northwind Hiring", "address": "hiring@northwind.example"}
+HOME = {"name": "Jordan Lee", "address": "jordan.lee@inbox.example"}
+SIDE = {"name": "Jordan Lee", "address": "jordan@fernwood.example"}
 P = {
     "maya": {"name": "Maya Chen", "address": "maya.chen@northwind.example"},
     "priya": {"name": "Priya Raman", "address": "priya@northwind.example"},
@@ -43,9 +48,26 @@ P = {
     "bean": {"name": "Bean & Leaf", "address": "receipts@beanleaf.example"},
     "prize": {"name": "Prize Desk", "address": "winner@prize-desk.example"},
     "secure": {"name": "Account Security", "address": "verify@secure-login.example"},
+    "ana": {"name": "Ana Lee", "address": "ana.lee@inbox.example"},
+    "rosa": {"name": "Rosa Díaz", "address": "rosa@pagesclub.example"},
+    "pine": {"name": "Pine & Paper", "address": "orders@pineandpaper.example"},
+    "maple": {"name": "Maple Court Management", "address": "office@maplecourt.example"},
+    "kitchen": {"name": "Small Kitchen", "address": "hello@smallkitchen.example"},
+    "press": {"name": "Ink & Ridge Printing", "address": "quotes@inkridge.example"},
+    "wren": {"name": "Wren Hollis", "address": "wren@fernwood.example"},
 }
 USER_LABELS = [("Label_projects", "Projects", "#2a78d6"), ("Label_receipts", "Receipts", "#1baf7a"),
                ("Label_travel", "Travel", "#eb6834"), ("Label_hiring", "Hiring", "#6250d6")]
+# each box: its owner, its file, its ids' prefix, its labels and the addresses it sends from (Gmail's sendAs)
+BOXES = {
+    "work": {"me": ME, "file": "sample.json", "prefix": "m", "label": "Work",
+             "labels": USER_LABELS, "send_as": [ME, HIRING]},
+    "personal": {"me": HOME, "file": "sample-personal.json", "prefix": "pm", "label": "Personal",
+                 "labels": [("Label_family", "Family", "#d4475e"), ("Label_receipts", "Receipts", "#1baf7a")],
+                 "send_as": [HOME]},
+    "side": {"me": SIDE, "file": "sample-side.json", "prefix": "sm", "label": "Fernwood",
+             "labels": [("Label_books", "Books", "#b06000")], "send_as": [SIDE]},
+}
 SYSTEM = ["INBOX", "SENT", "DRAFT", "SPAM", "TRASH", "STARRED", "UNREAD", "IMPORTANT", "CATEGORY_PERSONAL",
           "CATEGORY_SOCIAL", "CATEGORY_PROMOTIONS", "CATEGORY_UPDATES", "CATEGORY_FORUMS"]
 MIN, HOUR, DAY = 60, 3600, 86400
@@ -150,8 +172,12 @@ FLIGHT = """<div style="font-family:Helvetica,Arial,sans-serif;max-width:560px;m
 class Sample(Provider):
     name = "sample"
 
-    def __init__(self, folder: Optional[str] = None, now: Optional[float] = None):
-        self.path = os.path.join(folder, FILE) if folder else None
+    def __init__(self, folder: Optional[str] = None, now: Optional[float] = None, box: str = "work"):
+        if box not in BOXES:
+            raise ValueError(f"no sample box {box!r}")
+        self.box = box
+        self.me = dict(BOXES[box]["me"])
+        self.path = os.path.join(folder, BOXES[box]["file"]) if folder else None
         self.lock = threading.RLock()
         self.files: Dict[str, bytes] = {}
         got = None
@@ -161,20 +187,28 @@ class Sample(Provider):
                     got = json.load(f)
             except (OSError, ValueError):
                 got = None
-        if got and got.get("v") == 1:
+        if got and got.get("v") == 2:
             self.state = got
-        else:
-            self.state = {"v": 1, "made": now or time.time(), "threads": {}, "drafts": {}, "history": [],
-                          "version": 100, "n": 0, "labels": [list(x) for x in USER_LABELS], "files": {}}
+        else:                                   # (new, or from before the boxes: made again)
+            self.state = {"v": 2, "made": now or time.time(), "threads": {}, "drafts": {}, "history": [],
+                          "version": 100, "n": 0, "labels": [list(x) for x in BOXES[box]["labels"]], "files": {}}
             self._seed()
             self._save()
         self._make_files()
+
+    def forget(self) -> None:
+        """The box's file deleted (its account removed)."""
+        if self.path:
+            try:
+                os.remove(self.path)
+            except OSError:
+                pass
 
     # -- the made-up mailbox
 
     def _mid(self) -> str:
         self.state["n"] += 1
-        return f"m{self.state['n']:04d}"
+        return f"{BOXES[self.box]['prefix']}{self.state['n']:04d}"
 
     def _msg(self, tid: str, frm: dict, to: List[dict], ago: float, subject: str, text: str = "", html: str = "",
              labels: Iterable[str] = (), cc: List[dict] = (), atts: List[dict] = (), unsub: str = "") -> dict:
@@ -196,6 +230,47 @@ class Sample(Provider):
         self.state["threads"][tid] = {"id": tid, "messages": msgs, "v": self.state["version"]}
 
     def _seed(self) -> None:
+        {"work": self._seed_work, "personal": self._seed_personal, "side": self._seed_side}[self.box]()
+
+    def _seed_personal(self) -> None:
+        m, t = self._msg, self._thread
+        human = ["INBOX", "IMPORTANT", "CATEGORY_PERSONAL"]
+        t("p-dinner", [m("p-dinner", P["ana"], [HOME], 70 * MIN, "Sunday dinner at Mom's?",
+                         "Hey! Are you coming Sunday? Mom's making dumplings. Could you bring dessert, and maybe the "
+                         "photos from the hike?\n\nAna", labels=human + ["UNREAD", "Label_family"])])
+        t("p-run", [
+            m("p-run", P["sam"], [HOME], 30 * HOUR, "Saturday trail run",
+              "Up for the ridge loop on Saturday? 7am at the trailhead lot, about 9 miles.\n\nSam", labels=human),
+            m("p-run", HOME, [P["sam"]], 29 * HOUR, "Re: Saturday trail run", "In! I'll bring coffee.",
+              labels=["SENT"]),
+            m("p-run", P["sam"], [HOME], 5 * HOUR, "Re: Saturday trail run",
+              "Rain's forecast now. Push to Sunday morning, same time?\n\nSam", labels=human + ["UNREAD"]),
+        ])
+        t("p-books", [m("p-books", P["rosa"], [HOME], 2 * DAY, "Book club: next pick",
+                        "Three options for December: a short novel, a memoir, or the essay collection. Vote by Friday?"
+                        "\n\nRosa", labels=["INBOX", "CATEGORY_PERSONAL"])])
+        t("p-shipped", [m("p-shipped", P["pine"], [HOME], 6 * HOUR, "Your order has shipped",
+                          "Your order #PP-3381 (a notebook and two pens) shipped today and should arrive Thursday.",
+                          labels=["INBOX", "CATEGORY_UPDATES", "Label_receipts"])])
+        t("p-water", [m("p-water", P["maple"], [HOME], 20 * HOUR, "Building notice: water off Thursday 10-12",
+                        "Plumbers will work on the riser on Thursday. Water will be off from 10am to noon.",
+                        labels=["INBOX", "UNREAD", "CATEGORY_UPDATES"])])
+        t("p-soups", [m("p-soups", P["kitchen"], [HOME], 9 * HOUR, "Small Kitchen: five weeknight soups",
+                        "Five soups that take thirty minutes or less, starting with a lemony white bean.",
+                        labels=["INBOX", "CATEGORY_PROMOTIONS"], unsub="<https://smallkitchen.example/unsub>")])
+        t("p-hike", [m("p-hike", HOME, [P["ana"]], 3 * DAY, "Photos from the hike",
+                       "A few from Saturday. The lake one is my favourite.", labels=["SENT"])])
+
+    def _seed_side(self) -> None:
+        m, t = self._msg, self._thread
+        t("s-quote", [m("s-quote", P["press"], [SIDE], 3 * HOUR, "Quote: 200 copies, saddle-stitched",
+                        "Hi Jordan,\n\n200 copies, 32 pages, saddle-stitched: $640, ready in ten working days.\n\n"
+                        "Ink & Ridge", labels=["INBOX", "IMPORTANT", "UNREAD", "CATEGORY_PERSONAL"])])
+        t("s-cover", [m("s-cover", P["wren"], [SIDE], 26 * HOUR, "Cover sketches",
+                        "Two directions for the cover. I like the second, but tell me what you think.\n\nWren",
+                        labels=["INBOX", "IMPORTANT", "CATEGORY_PERSONAL", "Label_books"])])
+
+    def _seed_work(self) -> None:
         now = self.state["made"]
         m, t = self._msg, self._thread
         fd = _flight_day(now)
@@ -272,7 +347,7 @@ class Sample(Provider):
                           "Quick notes:\n- You'll own the onboarding metrics from next sprint.\n- Hiring: two "
                           "interviews next week, I'll send times.\n- Offsite: decision on budget by Friday.\n\nNina",
                           labels=["INBOX", "CATEGORY_PERSONAL"])])
-        t("t-aiko", [m("t-aiko", P["aiko"], [ME], 2 * DAY + 4 * HOUR, "Following up on my application",
+        t("t-aiko", [m("t-aiko", P["aiko"], [HIRING], 2 * DAY + 4 * HOUR, "Following up on my application",
                        "Hello Jordan,\n\nThank you again for the conversation last week about the product analyst "
                        "role. I wanted to check whether there is any update on next steps.\n\nBest regards,\nAiko "
                        "Tanaka", labels=["INBOX", "IMPORTANT", "CATEGORY_PERSONAL", "Label_hiring"])])
@@ -388,7 +463,11 @@ class Sample(Provider):
     # -- the provider's calls
 
     def account(self) -> Dict[str, str]:
-        return dict(ME)
+        return dict(self.me)
+
+    def send_as(self) -> List[dict]:
+        return [{"address": x["address"], "name": x["name"], "primary": k == 0, "default": k == 0, "signature": ""}
+                for k, x in enumerate(BOXES[self.box]["send_as"])]
 
     def labels(self) -> List[dict]:
         out = [{"id": x, "name": x, "type": "system", "color": ""} for x in SYSTEM]
@@ -470,7 +549,7 @@ class Sample(Provider):
                         continue
                     ls = [x for x in m["labels"] if x not in set(remove)]
                     for a in add:
-                        if a == "INBOX" and "SENT" in ls and len(t["messages"]) > 1 and m["from"] == ME:
+                        if a == "INBOX" and "SENT" in ls and len(t["messages"]) > 1 and m["from"] == self.me:
                             continue
                         if a not in ls:
                             ls.append(a)
@@ -563,9 +642,9 @@ class Sample(Provider):
     def reset(self) -> None:
         """The mailbox made again, as it was first made (now): what each browser test starts from."""
         with self.lock:
-            self.state = {"v": 1, "made": time.time(), "threads": {}, "drafts": {}, "history": [],
-                          "version": self.state["version"] + 1, "n": 0, "labels": [list(x) for x in USER_LABELS],
-                          "files": {}}
+            self.state = {"v": 2, "made": time.time(), "threads": {}, "drafts": {}, "history": [],
+                          "version": self.state["version"] + 1, "n": 0,
+                          "labels": [list(x) for x in BOXES[self.box]["labels"]], "files": {}}
             self._seed()
             self._save()
             self._make_files()
@@ -577,7 +656,7 @@ class Sample(Provider):
         with self.lock:
             tid = thread_id if thread_id in self.state["threads"] else f"t-{self._mid()}"
             t = self.state["threads"].setdefault(tid, {"id": tid, "messages": [], "v": 0})
-            m = self._msg(tid, frm, [ME], 0, subject, text, html, labels)
+            m = self._msg(tid, frm, [self.me], 0, subject, text, html, labels)
             m["date"] = time.time()
             if t["messages"]:
                 last = t["messages"][-1]

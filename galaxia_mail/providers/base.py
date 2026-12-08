@@ -38,6 +38,13 @@ class Provider:
         """{address, name} of the signed-in user."""
         raise NotImplementedError
 
+    def send_as(self) -> List[dict]:
+        """The addresses the user may send from in this mailbox (Gmail's sendAs list): [{address, name, primary,
+        default, signature}]. By default only its own."""
+        me = self.account()
+        return [{"address": me.get("address", ""), "name": me.get("name", ""), "primary": True, "default": True,
+                 "signature": ""}]
+
     def labels(self) -> List[dict]:
         """[{id, name, type: "system" | "user", color}]."""
         raise NotImplementedError

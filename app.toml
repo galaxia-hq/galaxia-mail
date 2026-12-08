@@ -2,8 +2,9 @@
 # the app's own agent (sorting new mail, one-line summaries, suggested replies, writing in the user's voice, answering
 # questions about the inbox) and tools for any agent attached to it: read, search, draft and label. Agents never
 # send mail: only the user's Send in the panel sends. (galaxia_mail/backend.py, a plain program written with
-# galaxia_app: a Python package, its dependencies Google's sign-in libraries in pyproject.toml.) One mailbox serves
-# every gatherer; each gatherer has one instance, and its agents use it when they work with it (access "task").
+# galaxia_app: a Python package, its dependencies Google's sign-in libraries in pyproject.toml.) Any number of Google
+# accounts, in one unified inbox or one at a time; they serve every gatherer; each gatherer has one instance, and its
+# agents use it when they work with it (access "task").
 name = "mail"
 label = "Mail"
 version = "1"
@@ -18,6 +19,11 @@ own) and the drafts waiting for them; with `thread` (a thread's id, a message's 
 in the panel), the whole thread; with `attachment` ("<message id>/<attachment id>", as mail_read shows it) an
 attachment's text (text, PDF) or the picture. mail_search takes Gmail's search syntax (from:, to:, subject:, is:unread,
 has:attachment, newer_than:7d, label:, in:anywhere ...) and lists the threads it finds.
+
+The user may have several Gmail accounts (work, personal ...). mail_read with no thread lists them. mail_read and
+mail_search cover every account unless you name one as `account` (its address); each thread they show says its
+account. A reply you draft goes from the account the thread came to; a new message from the `account` you name (an
+address it sends from), else the default account.
 
 When the user opens a thread in the panel, you're told ("The user opened the thread ... in the Mail panel [thread
 <id>]"). The latest of these is what they're looking at: when they say "this", "this email", "here" or "that thread",
@@ -97,23 +103,23 @@ every = "1m"
 
 [[tools]]
 name = "read"
-description = "The user's Gmail: with no `thread`, what they have open in the Mail panel, their inbox by split, and the drafts waiting for them; with `thread` (a thread's or a message's id, or \"open\"), the whole thread; with `attachment` (\"<message id>/<attachment id>\"), its text or picture."
-input_schema = { type = "object", properties = { thread = { type = "string", description = "a thread's id, a message's id (its thread), or \"open\": what the user has open in the Mail panel" }, attachment = { type = "string", description = "\"<message id>/<attachment id>\", as mail_read shows it" } } }
+description = "The user's Gmail, every account of theirs unless `account` names one: with no `thread`, what they have open in the Mail panel, their accounts, their inbox by split, and the drafts waiting for them; with `thread` (a thread's or a message's id, or \"open\"), the whole thread; with `attachment` (\"<message id>/<attachment id>\"), its text or picture."
+input_schema = { type = "object", properties = { thread = { type = "string", description = "a thread's id, a message's id (its thread), or \"open\": what the user has open in the Mail panel" }, attachment = { type = "string", description = "\"<message id>/<attachment id>\", as mail_read shows it" }, account = { type = "string", description = "one of the user's accounts, by its address: only its mail (default: every account)" } } }
 
 [[tools]]
 name = "search"
 description = "Search the user's Gmail with Gmail's search syntax (words, from:, to:, subject:, is:unread, has:attachment, newer_than:7d, before:/after:YYYY/MM/DD, label:, in:anywhere); each hit names its thread, to read with mail_read."
-input_schema = { type = "object", properties = { query = { type = "string" }, limit = { type = "integer", description = "how many threads (default 20, at most 50)" } }, required = ["query"] }
+input_schema = { type = "object", properties = { query = { type = "string" }, limit = { type = "integer", description = "how many threads (default 20, at most 50)" }, account = { type = "string", description = "one of the user's accounts, by its address: only its mail (default: every account)" } }, required = ["query"] }
 
 [[tools]]
 name = "draft"
-description = "Draft an email for the user to send: it waits in the Mail panel and in Gmail's Drafts, where they send, edit or discard it (you are told which). Nothing is sent by this tool. With `draft` (a waiting draft's id): that draft's text (and recipients or subject, if given) replaced."
-input_schema = { type = "object", properties = { kind = { type = "string", enum = ["new", "reply", "reply_all", "forward"], description = "new (the default without a thread), reply (the default with one), reply_all or forward" }, thread = { type = "string", description = "the thread it answers or forwards: its id, a message's id, or \"open\"" }, to = { type = "array", items = { type = "string" }, description = "addresses (\"Maya Chen <maya@example.com>\" or just the address); for a reply, by default who wrote last" }, cc = { type = "array", items = { type = "string" } }, bcc = { type = "array", items = { type = "string" } }, subject = { type = "string", description = "for a new message (a reply keeps the thread's)" }, text = { type = "string", description = "the body, in plain text, as the user would write it" }, draft = { type = "string", description = "a waiting draft's id, to change it" } }, required = ["text"] }
+description = "Draft an email for the user to send: it waits in the Mail panel and in Gmail's Drafts, where they send, edit or discard it (you are told which). Nothing is sent by this tool. A reply goes from the account its thread came to (and the address it was sent to); a new message from `account`, else the default account. With `draft` (a waiting draft's id): that draft's text (and recipients or subject, if given) replaced."
+input_schema = { type = "object", properties = { kind = { type = "string", enum = ["new", "reply", "reply_all", "forward"], description = "new (the default without a thread), reply (the default with one), reply_all or forward" }, thread = { type = "string", description = "the thread it answers or forwards: its id, a message's id, or \"open\"" }, to = { type = "array", items = { type = "string" }, description = "addresses (\"Maya Chen <maya@example.com>\" or just the address); for a reply, by default who wrote last" }, cc = { type = "array", items = { type = "string" } }, bcc = { type = "array", items = { type = "string" } }, subject = { type = "string", description = "for a new message (a reply keeps the thread's)" }, text = { type = "string", description = "the body, in plain text, as the user would write it" }, draft = { type = "string", description = "a waiting draft's id, to change it" }, account = { type = "string", description = "for a new message: the account (or an address it sends from) it goes from; default: the default account. A reply goes from its thread's account" } }, required = ["text"] }
 
 [[tools]]
 name = "label"
 description = "Change threads in the user's own mailbox: archive, unarchive, star, unstar, label, unlabel, snooze (until a time), unsnooze, read, unread. The user sees what you did in the Mail panel and can undo it. Only when the user asks."
-input_schema = { type = "object", properties = { threads = { type = "array", items = { type = "string" }, description = "thread ids, or \"open\"" }, action = { type = "string", enum = ["archive", "unarchive", "star", "unstar", "label", "unlabel", "snooze", "unsnooze", "read", "unread"] }, label = { type = "string", description = "for label and unlabel: the label's name (made if it is new)" }, until = { type = "string", description = "for snooze: when it comes back, as an ISO time such as 2026-12-09T09:00" } }, required = ["threads", "action"] }
+input_schema = { type = "object", properties = { threads = { type = "array", items = { type = "string" }, description = "thread ids, or \"open\"" }, action = { type = "string", enum = ["archive", "unarchive", "star", "unstar", "label", "unlabel", "snooze", "unsnooze", "read", "unread"] }, label = { type = "string", description = "for label and unlabel: the label's name (made if it is new)" }, until = { type = "string", description = "for snooze: when it comes back, as an ISO time such as 2026-12-09T09:00" }, account = { type = "string", description = "the account the threads are in, by its address (a check)" } }, required = ["threads", "action"] }
 
 [[tools]]
 name = "triage"
@@ -136,7 +142,7 @@ description = "An agent drafted an email for the user: {draft, thread, subject}.
 
 [[events]]
 name = "mail.sent"
-description = "The user sent an email from the panel: {thread, message, subject, draft (the agent's draft it was, or null)}."
+description = "The user sent an email from the panel: {thread, message, subject, draft (the agent's draft it was, or null), from}."
 
 [[events]]
 name = "mail.discarded"

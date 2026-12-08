@@ -78,7 +78,7 @@ class GmailTest(GoogleBase):
         self.assertEqual([r["subject"] for r in rows], ["Q3 budget"])
         self.assertEqual([r["subject"] for r in self.ask("GET", "list", query={"view": "split:news"})["rows"]],
                          ["This week"])
-        self.assertTrue(self.kept()["token"].startswith("at-"))         # the refreshed access token, kept
+        self.assertTrue(self.kept()["accounts"]["a1"]["token"].startswith("at-"))   # the refreshed token, kept
         mode = stat.S_IMODE(os.stat(os.path.join(self.data, be.CREDENTIALS)).st_mode)
         self.assertEqual(mode, 0o600)
 
@@ -136,12 +136,12 @@ class GmailTest(GoogleBase):
 
     def test_an_expired_access_token_is_refreshed_on_its_own(self):
         self.app.sync()
-        before = self.kept()["token"]
+        before = self.kept()["accounts"]["a1"]["token"]
         self.g.expire()                                     # Google refuses the access token now: 401
         self.g.deliver("Sam Ortiz <sam.ortiz@example.org>", "Hi", "Hello", labels=("INBOX",))
         self.app.sync()
         self.assertEqual(self.app.status, "connected", self.app.error)
-        self.assertNotEqual(self.kept()["token"], before)
+        self.assertNotEqual(self.kept()["accounts"]["a1"]["token"], before)
 
     def test_a_revoked_sign_in_says_sign_in_again(self):
         self.app.sync()
@@ -192,7 +192,7 @@ class SignInTest(GoogleBase):
         self.assertIn("didn't match", visit(q["redirect_uri"] + "?code=good-code&state=wrong"))
         page = visit(q["redirect_uri"] + "?" + urllib.parse.urlencode({"code": "good-code", "state": q["state"]}))
         self.assertIn("Signed in to Mail", page)
-        self.assertEqual(self.kept()["refresh_token"], "rt-good")
+        self.assertEqual(self.kept()["accounts"]["a1"]["refresh_token"], "rt-good")
         self.app.sync()
         self.assertEqual((self.app.status, self.app.account["address"]), ("connected", "jordan@example.com"))
         self.assertEqual(len(self.ask("GET", "list", query={"view": "inbox"})["rows"]), 2)

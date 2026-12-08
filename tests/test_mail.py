@@ -108,7 +108,7 @@ class ManifestTest(unittest.TestCase):
 class SyncTest(Base):
     def test_it_syncs_the_sample_and_splits_the_inbox(self):
         self.assertEqual(self.app.status, "connected")
-        self.assertEqual(self.app.account["address"], "jordan@example.com")
+        self.assertEqual(self.app.account["address"], "jordan@northwind.example")
         counts = self.ask("GET", "state")["counts"]["splits"]
         self.assertEqual({k: v["total"] for k, v in counts.items()},
                          {"important": 6, "other": 3, "news": 4, "notifications": 8})
@@ -487,9 +487,13 @@ class SettingsTest(Base):
         self.assertEqual(self.ask("GET", "state")["settings"]["undo_seconds"], 10)
         self.assertTrue(self.told("reset"))
 
-    def test_sample_mail_can_be_delivered_and_the_real_sign_in_is_refused_on_the_sample(self):
+    def test_sample_mail_can_be_delivered_and_sign_in_adds_a_made_up_account(self):
         self.ask("POST", "sample/deliver", {"from": "leo", "subject": "Hello"})
-        self.refused("POST", "connect", {"client_json": "{}"})
+        got = self.ask("POST", "connect", {"client_json": "{}"})      # (no Google: the next sample account, at once)
+        self.assertEqual(got["auth_url"], "")
+        self.assertEqual([a["address"] for a in got["setup"]["accounts"]],
+                         ["jordan@northwind.example", "jordan.lee@inbox.example"])
+        self.assertEqual(got["setup"]["default"], "a1")
         self.refused("POST", "disconnect")
 
 
@@ -509,7 +513,7 @@ class PiecesTest(unittest.TestCase):
     def test_build_a_reply_and_read_it_back_as_gmail_would(self):
         raw = mime.build({"to": ["Maya Chen <maya@example.com>"], "cc": "leo@example.com", "subject": "Re: Budget",
                           "text": "Yes.", "html": "<p>Yes.</p>", "in_reply_to": "<a@x>", "references": "<z@x>"},
-                         {"name": "Jordan Lee", "address": "jordan@example.com"},
+                         {"name": "Jordan Lee", "address": "jordan@northwind.example"},
                          [("notes.txt", "text/plain", b"hello")])
         import email
         import email.policy

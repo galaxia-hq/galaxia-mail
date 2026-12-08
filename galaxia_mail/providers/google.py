@@ -232,6 +232,17 @@ class Gmail(Provider):
         got = self._call("GET", "profile")
         return {"address": got.get("emailAddress", "").lower(), "name": ""}
 
+    def send_as(self) -> List[dict]:
+        got = self._call("GET", "settings/sendAs")
+        out = []
+        for x in got.get("sendAs") or []:
+            if not x.get("sendAsEmail") or x.get("verificationStatus") not in (None, "", "accepted"):
+                continue
+            out.append({"address": x["sendAsEmail"].lower(), "name": x.get("displayName") or "",
+                        "primary": bool(x.get("isPrimary")), "default": bool(x.get("isDefault")),
+                        "signature": x.get("signature") or ""})
+        return out or super().send_as()
+
     def labels(self) -> List[dict]:
         got = self._call("GET", "labels")
         out = []

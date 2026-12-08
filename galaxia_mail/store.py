@@ -1,5 +1,5 @@
-"""What Mail keeps, in its data folder (mail.db): a cache of the mailbox (threads, with their messages, and labels),
-and the app's own state, which Gmail has no place for: what the AI said of each thread, snoozes, reminders, messages
+"""What Mail keeps, in its data folder (mail.db): a cache of the mailboxes (threads, with their messages, each kept
+with the account it came from -- an account's key, as the backend names it), and the app's own state, which Gmail has no place for: what the AI said of each thread, snoozes, reminders, messages
 held to send (undo send, send later), agents' drafts, contacts seen, recent searches, senders whose pictures are
 shown, what agents did (to undo), questions and writing asked of the AI, and the settings.
 
@@ -10,12 +10,13 @@ import sqlite3
 import threading
 import time
 import uuid
-from typing import Dict, Iterable, List, Optional
+from typing import Dict, Iterable, List, Optional, Tuple
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS threads (
     id TEXT PRIMARY KEY, data TEXT NOT NULL, labels TEXT NOT NULL DEFAULT '', last REAL NOT NULL DEFAULT 0,
-    unread INTEGER NOT NULL DEFAULT 0, history TEXT NOT NULL DEFAULT '', fetched REAL NOT NULL DEFAULT 0);
+    unread INTEGER NOT NULL DEFAULT 0, history TEXT NOT NULL DEFAULT '', fetched REAL NOT NULL DEFAULT 0,
+    account TEXT NOT NULL DEFAULT '');
 CREATE INDEX IF NOT EXISTS threads_last ON threads (last);
 CREATE TABLE IF NOT EXISTS ai (
     thread TEXT PRIMARY KEY, split TEXT NOT NULL DEFAULT '', marks TEXT NOT NULL DEFAULT '[]',
@@ -62,6 +63,15 @@ def shown_messages(thread: dict) -> List[dict]:
     return [m for m in thread.get("messages") or [] if "DRAFT" not in (m.get("labels") or [])]
 
 
+def _in_account(sql: str, args: list, account) -> Tuple[str, list]:
+    if account is None:
+        return sql, args
+    keys = [account] if isinstance(account, str) else list(account)
+    if not keys:
+        return sql + " AND 0", args
+    return sql + f" AND account IN ({', '.join('?' for _ in keys)})", args + keys
+
+
 class Store:
     def __init__(self, path: str):
         self.lock = threading.RLock()
@@ -70,6 +80,10 @@ class Store:
         with self.lock:
             self.db.execute("PRAGMA journal_mode=WAL")
             self.db.executescript(SCHEMA)
+            cols = {r["name"] for r in self.db.execute("PRAGMA table_info(threads)").fetchall()}
+            if "account" not in cols:           # (a mail.db from before accounts: its threads are the first's)
+                self.db.execute("ALTER TABLE threads ADD COLUMN account TEXT NOT NULL DEFAULT ''")
+            self.db.execute("CREATE INDEX IF NOT EXISTS threads_account ON threads (account)")
 
     def close(self) -> None:
         with self.lock:
@@ -92,20 +106,56 @@ class Store:
 
     # -- the mailbox's threads
 
-    def put_thread(self, t: dict) -> None:
+    def put_thread(self, t: dict, account: Optional[str] = None) -> None:
+        """A thread kept (made or replaced), with its account: `account`, else the one the thread says, else the one
+        it was kept with."""
+        if account is None:
+            account = t.get("account")
+        if account is None:
+            account = self.account_of(t["id"]) or ""
+        t = {**t, "account": account}
         labels = _labels_of(t)
         if any("DRAFT" in (m.get("labels") or []) for m in t.get("messages") or []):
             labels.append("DRAFT")              # (a draft in it: listed in Drafts; its other labels are the mail's)
         msgs = shown_messages(t)
         last = max((m.get("date") or 0 for m in msgs or t.get("messages") or []), default=0)
         unread = int("UNREAD" in labels)
-        self._do("INSERT OR REPLACE INTO threads (id, data, labels, last, unread, history, fetched) VALUES "
-                 "(?, ?, ?, ?, ?, ?, ?)", (t["id"], json.dumps(t), " " + " ".join(labels) + " ", last, unread,
-                                           str(t.get("history") or ""), time.time()))
+        self._do("INSERT OR REPLACE INTO threads (id, data, labels, last, unread, history, fetched, account) VALUES "
+                 "(?, ?, ?, ?, ?, ?, ?, ?)", (t["id"], json.dumps(t), " " + " ".join(labels) + " ", last, unread,
+                                              str(t.get("history") or ""), time.time(), account))
+
+    @staticmethod
+    def _of(r: sqlite3.Row) -> dict:
+        t = json.loads(r["data"])
+        t["account"] = r["account"]
+        return t
 
     def thread(self, tid: str) -> Optional[dict]:
-        r = self._one("SELECT data FROM threads WHERE id = ?", (tid,))
-        return json.loads(r["data"]) if r else None
+        r = self._one("SELECT data, account FROM threads WHERE id = ?", (tid,))
+        return self._of(r) if r else None
+
+    def account_of(self, tid: str) -> Optional[str]:
+        r = self._one("SELECT account FROM threads WHERE id = ?", (tid,))
+        return r["account"] if r else None
+
+    def accounts_of(self) -> Dict[str, str]:
+        """Every kept thread's account: {thread id: account}."""
+        return {r["id"]: r["account"] for r in self._all("SELECT id, account FROM threads")}
+
+    def give_account(self, account: str) -> None:
+        """The threads kept before accounts were: `account`'s."""
+        self._do("UPDATE threads SET account = ? WHERE account = ''", (account,))
+
+    def drop_account(self, account: str) -> List[str]:
+        """An account's cache forgotten: its threads, what the AI said of them, their snoozes and reminders -> their
+        ids."""
+        ids = self.all_ids(account)
+        with self.lock:
+            for tid in ids:
+                for table, col in (("threads", "id"), ("ai", "thread"), ("snoozes", "thread"),
+                                   ("reminders", "thread")):
+                    self.db.execute(f"DELETE FROM {table} WHERE {col} = ?", (tid,))
+        return ids
 
     def history_of(self, tid: str) -> Optional[str]:
         r = self._one("SELECT history FROM threads WHERE id = ?", (tid,))
@@ -114,8 +164,12 @@ class Store:
     def drop_thread(self, tid: str) -> None:
         self._do("DELETE FROM threads WHERE id = ?", (tid,))
 
-    def threads_with(self, label: str = "", without: Iterable[str] = (), most: int = 500) -> List[dict]:
-        sql, args = "SELECT data FROM threads WHERE 1=1", []
+    def threads_with(self, label: str = "", without: Iterable[str] = (), most: int = 500,
+                     account=None) -> List[dict]:
+        """The kept threads with `label` and none of `without`, newest first; `account`: an account's key (or a list
+        of them) -- else every account's."""
+        sql, args = "SELECT data, account FROM threads WHERE 1=1", []
+        sql, args = _in_account(sql, args, account)
         if label:
             sql += " AND labels LIKE ?"
             args.append(f"% {label} %")
@@ -124,7 +178,7 @@ class Store:
             args.append(f"% {w} %")
         sql += " ORDER BY last DESC LIMIT ?"
         args.append(most)
-        return [json.loads(r["data"]) for r in self._all(sql, args)]
+        return [self._of(r) for r in self._all(sql, args)]
 
     def threads(self, ids: Iterable[str]) -> List[dict]:
         out = []
@@ -134,22 +188,24 @@ class Store:
                 out.append(t)
         return out
 
-    def all_ids(self) -> List[str]:
-        return [r["id"] for r in self._all("SELECT id FROM threads")]
+    def all_ids(self, account=None) -> List[str]:
+        sql, args = _in_account("SELECT id FROM threads WHERE 1=1", [], account)
+        return [r["id"] for r in self._all(sql, args)]
 
     def message(self, mid: str) -> Optional[dict]:
-        r = self._one("SELECT data FROM threads WHERE data LIKE ?", (f'%"id": "{mid}"%',))
+        r = self._one("SELECT data, account FROM threads WHERE data LIKE ?", (f'%"id": "{mid}"%',))
         if not r:
             return None
-        for m in json.loads(r["data"]).get("messages") or []:
+        t = self._of(r)
+        for m in t.get("messages") or []:
             if m.get("id") == mid:
-                return m
+                return {**m, "thread_id": m.get("thread_id") or t["id"]}
         return None
 
-    def find_text(self, words: str, most: int = 20) -> List[dict]:
-        rows = self._all("SELECT data FROM threads WHERE data LIKE ? ORDER BY last DESC LIMIT ?",
-                         (f"%{words}%", most))
-        return [json.loads(r["data"]) for r in rows]
+    def find_text(self, words: str, most: int = 20, account=None) -> List[dict]:
+        sql, args = _in_account("SELECT data, account FROM threads WHERE data LIKE ?", [f"%{words}%"], account)
+        rows = self._all(sql + " ORDER BY last DESC LIMIT ?", args + [most])
+        return [self._of(r) for r in rows]
 
     # -- what the AI said of a thread
 

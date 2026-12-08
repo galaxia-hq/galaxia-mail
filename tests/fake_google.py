@@ -6,7 +6,9 @@ from the RFC 5322 bytes the app sends (as Gmail makes them), so the app's parsin
     g.deliver(frm, subject, text, labels)  a message arriving (a history entry, as Gmail's)
     g.expire()                             every access token refused from now on (401): the app refreshes
     g.revoke()                             the refresh token refused too (400 invalid_grant): signed out
-    g.stop()                               gone: the network down"""
+    g.stop()                               gone: the network down
+    g.add_user(address)                    another user, with a mailbox of their own (deliver(..., to=address);
+                                           expire(address), revoke(address): theirs only)"""
 
 import base64
 import email
@@ -33,9 +35,12 @@ def unb64(s: str) -> bytes:
     return base64.urlsafe_b64decode(s + "=" * (-len(s) % 4))
 
 
-class FakeGoogle:
-    def __init__(self):
-        self.lock = threading.RLock()
+class Box:
+    """One user's mailbox: its messages (Gmail's JSON resources), attachments, drafts, labels, history and the
+    addresses it sends from."""
+
+    def __init__(self, me: str, prefix: str, send_as=()):
+        self.me, self.prefix = me, prefix
         self.messages: Dict[str, dict] = {}
         self.atts: Dict[str, bytes] = {}
         self.drafts: Dict[str, str] = {}          # draft id -> message id
@@ -45,11 +50,49 @@ class FakeGoogle:
         self.history: List[tuple] = []
         self.hid = 1000
         self.n = 0
-        self.tokens = set()
-        self.refresh_tokens = {"rt-good"}
-        self.codes = {"good-code"}
+        self.send_as = [{"sendAsEmail": me, "displayName": "", "isPrimary": True, "isDefault": True,
+                         "verificationStatus": "accepted"}] + [
+            {"sendAsEmail": x, "displayName": "", "isPrimary": False, "isDefault": False,
+             "verificationStatus": "accepted"} for x in send_as]
+
+
+class FakeGoogle:
+    """Google for any number of users (`add_user`), each with its own mailbox, tokens and sign-in code; the first is
+    ME. What the tests from before several users call (deliver, messages, drafts, labels, labels_of, expire,
+    revoke...) is ME's unless a user is named."""
+
+    def __init__(self):
+        self.lock = threading.RLock()
+        self.boxes: Dict[str, Box] = {ME: Box(ME, "g")}
+        self.tokens: Dict[str, str] = {}          # access token -> its user
+        self.refresh_tokens = {"rt-good": ME}
+        self.codes = {"good-code": ME}
+        self.n = 0
         self.calls: List[tuple] = []
         self.server = None
+
+    def add_user(self, address: str, send_as=()) -> Box:
+        """Another user: their refresh token is "rt-<name>", their sign-in code "code-<name>" (<name>: the address
+        before the @)."""
+        with self.lock:
+            name = address.split("@")[0]
+            box = self.boxes[address] = Box(address, "hijklmnop"[len(self.boxes) - 1], send_as)
+            self.refresh_tokens[f"rt-{name}"] = address
+            self.codes[f"code-{name}"] = address
+            return box
+
+    # (ME's mailbox, as the tests from before several users read it)
+    @property
+    def messages(self):
+        return self.boxes[ME].messages
+
+    @property
+    def drafts(self):
+        return self.boxes[ME].drafts
+
+    @property
+    def labels(self):
+        return self.boxes[ME].labels
 
     # -- the test's side
 
@@ -83,10 +126,11 @@ class FakeGoogle:
                 auth = self.headers.get("Authorization", "")
                 if not auth.startswith("Bearer ") or auth[7:] not in me.tokens:
                     return self._send(401, {"error": {"code": 401, "message": "Invalid Credentials"}})
+                user = me.tokens[auth[7:]]
                 path = u.path.split("/gmail/v1/users/me/", 1)[-1]
-                me.calls.append((method, path))
+                me.calls.append((method, path) if user == ME else (method, path, user))
                 try:
-                    code, body = me.route(method, path, q, json.loads(raw) if raw else {})
+                    code, body = me.route(method, path, q, json.loads(raw) if raw else {}, user)
                 except KeyError:
                     code, body = 404, {"error": {"code": 404, "message": "Not Found"}}
                 self._send(code, body)
@@ -123,32 +167,45 @@ class FakeGoogle:
         c["installed"]["token_uri"] = self.token_uri
         return c
 
-    def kept(self, token: Optional[str] = None, expiry: Optional[float] = None) -> dict:
-        """What credentials.json keeps after a sign-in: a refresh token (and an access token, if given)."""
+    def kept(self, token: Optional[str] = None, expiry: Optional[float] = None, user: str = ME) -> dict:
+        """What credentials.json kept after a sign-in, before Mail had accounts: a refresh token (and an access
+        token, if given). (`account`: the same, as one account's entry in today's credentials.json.)"""
         if token:
-            self.tokens.add(token)
-        return {"client": self.client(), "refresh_token": "rt-good", "token": token, "expiry": expiry,
+            self.tokens[token] = user
+        rt = next(k for k, v in self.refresh_tokens.items() if v == user)
+        return {"client": self.client(), "refresh_token": rt, "token": token, "expiry": expiry,
                 "scopes": ["https://www.googleapis.com/auth/gmail.modify"]}
 
-    def expire(self) -> None:
-        with self.lock:
-            self.tokens.clear()
+    def account(self, user: str = ME) -> dict:
+        k = self.kept(user=user)
+        return {x: k[x] for x in ("refresh_token", "token", "expiry", "scopes")}
 
-    def revoke(self) -> None:
+    def expire(self, user: Optional[str] = None) -> None:
+        """Access tokens refused from now on (401): `user`'s, else everyone's."""
         with self.lock:
-            self.tokens.clear()
-            self.refresh_tokens.clear()
+            for t, u in list(self.tokens.items()):
+                if user is None or u == user:
+                    del self.tokens[t]
 
-    def _changed(self, tid: str) -> None:
-        self.hid += 1
-        self.history.append((self.hid, tid))
-
-    def put_raw(self, raw: bytes, labels: List[str], thread_id: str = "") -> dict:
+    def revoke(self, user: Optional[str] = None) -> None:
+        """Signed out: the refresh token refused too (400 invalid_grant) -- `user`'s, else everyone's."""
         with self.lock:
-            self.n += 1
-            mid = f"g{self.n:04d}"
+            self.expire(user)
+            for t, u in list(self.refresh_tokens.items()):
+                if user is None or u == user:
+                    del self.refresh_tokens[t]
+
+    def _changed(self, box: Box, tid: str) -> None:
+        box.hid += 1
+        box.history.append((box.hid, tid))
+
+    def put_raw(self, raw: bytes, labels: List[str], thread_id: str = "", user: str = ME) -> dict:
+        with self.lock:
+            box = self.boxes[user]
+            box.n += 1
+            mid = f"{box.prefix}{box.n:04d}"
             msg = email.message_from_bytes(raw, policy=email.policy.default)
-            tid = thread_id or self._thread_of(msg) or f"th{self.n:04d}"
+            tid = thread_id or self._thread_of(box, msg) or f"t{box.prefix}{box.n:04d}"
 
             def payload(part, pid="0"):
                 headers = [{"name": k, "value": str(v)} for k, v in part.items()]
@@ -160,7 +217,7 @@ class FakeGoogle:
                 name = part.get_filename() or ""
                 if name:
                     aid = f"att-{mid}-{pid}"
-                    self.atts[aid] = data
+                    box.atts[aid] = data
                     body = {"attachmentId": aid, "size": len(data)}
                 else:
                     body = {"data": b64(data), "size": len(data)}
@@ -173,26 +230,28 @@ class FakeGoogle:
                     break
             date = msg.get("Date")
             ts = email.utils.parsedate_to_datetime(str(date)).timestamp() if date else time.time()
-            self.messages[mid] = {"id": mid, "threadId": tid, "labelIds": list(labels), "snippet": " ".join(text.split())[:100],
-                                  "internalDate": str(int(ts * 1000)), "payload": payload(msg)}
-            self._changed(tid)
-            return self.messages[mid]
+            box.messages[mid] = {"id": mid, "threadId": tid, "labelIds": list(labels),
+                                 "snippet": " ".join(text.split())[:100], "internalDate": str(int(ts * 1000)),
+                                 "payload": payload(msg)}
+            self._changed(box, tid)
+            return box.messages[mid]
 
-    def _thread_of(self, msg) -> str:
+    def _thread_of(self, box: Box, msg) -> str:
         refs = str(msg.get("In-Reply-To") or "").strip()
         if not refs:
             return ""
-        for m in self.messages.values():
+        for m in box.messages.values():
             for h in m["payload"]["headers"]:
                 if h["name"].lower() == "message-id" and h["value"].strip() == refs:
                     return m["threadId"]
         return ""
 
     def deliver(self, frm: str, subject: str, text: str, labels=("INBOX", "UNREAD"), thread_id: str = "",
-                attach: Optional[tuple] = None, html: str = "") -> dict:
+                attach: Optional[tuple] = None, html: str = "", to: str = ME) -> dict:
+        """A message arriving in `to`'s mailbox (ME's by default)."""
         from email.message import EmailMessage
         m = EmailMessage()
-        m["From"], m["To"], m["Subject"] = frm, ME, subject
+        m["From"], m["To"], m["Subject"] = frm, to, subject
         m["Date"] = email.utils.formatdate(localtime=True)
         m["Message-ID"] = email.utils.make_msgid(domain="sender.example")
         m.set_content(text)
@@ -202,13 +261,14 @@ class FakeGoogle:
             name, mime, data = attach
             main, sub = mime.split("/")
             m.add_attachment(data, maintype=main, subtype=sub, filename=name)
-        return self.put_raw(m.as_bytes(), list(labels), thread_id)
+        user = next((u for u, b in self.boxes.items() if to in [x["sendAsEmail"] for x in b.send_as]), ME)
+        return self.put_raw(m.as_bytes(), list(labels), thread_id, user)
 
-    def thread_ids(self) -> List[str]:
-        return sorted({m["threadId"] for m in self.messages.values()})
+    def thread_ids(self, user: str = ME) -> List[str]:
+        return sorted({m["threadId"] for m in self.boxes[user].messages.values()})
 
-    def labels_of(self, tid: str) -> set:
-        return set().union(*[set(m["labelIds"]) for m in self.messages.values() if m["threadId"] == tid])
+    def labels_of(self, tid: str, user: str = ME) -> set:
+        return set().union(*[set(m["labelIds"]) for m in self.boxes[user].messages.values() if m["threadId"] == tid])
 
     # -- OAuth's token endpoint
 
@@ -217,32 +277,34 @@ class FakeGoogle:
             if form.get("grant_type") == "refresh_token":
                 if form.get("refresh_token") not in self.refresh_tokens:
                     return 400, {"error": "invalid_grant", "error_description": "Token has been expired or revoked."}
+                user = self.refresh_tokens[form["refresh_token"]]
             elif form.get("grant_type") == "authorization_code":
                 if form.get("code") not in self.codes or not form.get("code_verifier"):
                     return 400, {"error": "invalid_grant"}
+                user = self.codes[form["code"]]
             else:
                 return 400, {"error": "unsupported_grant_type"}
             self.n += 1
             tok = f"at-{self.n}"
-            self.tokens.add(tok)
+            self.tokens[tok] = user
             out = {"access_token": tok, "expires_in": 3600, "token_type": "Bearer",
                    "scope": " ".join(["https://www.googleapis.com/auth/gmail.modify",
                                       "https://www.googleapis.com/auth/gmail.compose",
                                       "https://www.googleapis.com/auth/gmail.send"])}
             if form.get("grant_type") == "authorization_code":
-                out["refresh_token"] = "rt-good"
+                out["refresh_token"] = next(k for k, v in self.refresh_tokens.items() if v == user)
             return 200, out
 
     # -- Gmail
 
-    def _thread(self, tid: str) -> dict:
-        msgs = sorted((m for m in self.messages.values() if m["threadId"] == tid), key=lambda m: int(m["internalDate"]))
+    def _thread(self, box: Box, tid: str) -> dict:
+        msgs = sorted((m for m in box.messages.values() if m["threadId"] == tid), key=lambda m: int(m["internalDate"]))
         if not msgs:
             raise KeyError(tid)
-        return {"id": tid, "historyId": str(self.hid), "messages": msgs}
+        return {"id": tid, "historyId": str(box.hid), "messages": msgs}
 
-    def _matches(self, tid: str, q: str, labels: List[str]) -> bool:
-        has = self.labels_of(tid)
+    def _matches(self, box: Box, tid: str, q: str, labels: List[str]) -> bool:
+        has = self.labels_of(tid, box.me)
         if labels and not set(labels) <= has:
             return False
         words = (q or "").split()
@@ -258,35 +320,38 @@ class FakeGoogle:
                 continue
             else:
                 text = " ".join(m["snippet"] + " " + " ".join(h["value"] for h in m["payload"]["headers"])
-                                for m in self.messages.values() if m["threadId"] == tid).lower()
+                                for m in box.messages.values() if m["threadId"] == tid).lower()
                 ok = w.lower() in text
             if ok == neg:
                 return False
         return True
 
-    def route(self, method: str, path: str, q: dict, body: dict):
+    def route(self, method: str, path: str, q: dict, body: dict, user: str = ME):
         with self.lock:
+            box = self.boxes[user]
             parts = path.strip("/").split("/")
             one = lambda k: (q.get(k) or [""])[0]  # noqa: E731
             if path == "profile":
-                return 200, {"emailAddress": ME, "historyId": str(self.hid)}
+                return 200, {"emailAddress": user, "historyId": str(box.hid)}
+            if path == "settings/sendAs":
+                return 200, {"sendAs": box.send_as}
             if path == "labels" and method == "GET":
-                return 200, {"labels": self.labels}
+                return 200, {"labels": box.labels}
             if path == "labels" and method == "POST":
-                lb = {"id": f"Label_{len(self.labels)}", "name": body["name"], "type": "user"}
-                self.labels.append(lb)
+                lb = {"id": f"Label_{len(box.labels)}", "name": body["name"], "type": "user"}
+                box.labels.append(lb)
                 return 200, lb
             if path == "threads" and method == "GET":
-                tids = [t for t in self.thread_ids() if self._matches(t, one("q"), q.get("labelIds") or [])]
-                tids.sort(key=lambda t: -max(int(m["internalDate"]) for m in self.messages.values()
+                tids = [t for t in self.thread_ids(user) if self._matches(box, t, one("q"), q.get("labelIds") or [])]
+                tids.sort(key=lambda t: -max(int(m["internalDate"]) for m in box.messages.values()
                                              if m["threadId"] == t))
                 most = int(one("maxResults") or 100)
-                return 200, {"threads": [{"id": t, "historyId": str(self.hid)} for t in tids[:most]]}
+                return 200, {"threads": [{"id": t, "historyId": str(box.hid)} for t in tids[:most]]}
             if parts[0] == "threads" and len(parts) == 2:
-                return 200, self._thread(parts[1])
+                return 200, self._thread(box, parts[1])
             if parts[0] == "threads" and len(parts) == 3:
                 tid, op = parts[1], parts[2]
-                msgs = [m for m in self.messages.values() if m["threadId"] == tid]
+                msgs = [m for m in box.messages.values() if m["threadId"] == tid]
                 if not msgs:
                     raise KeyError(tid)
                 for m in msgs:
@@ -297,37 +362,37 @@ class FakeGoogle:
                         m["labelIds"] = [x for x in m["labelIds"] if x != "INBOX"] + ["TRASH"]
                     elif op == "untrash":
                         m["labelIds"] = [x for x in m["labelIds"] if x != "TRASH"]
-                self._changed(tid)
-                return 200, self._thread(tid)
+                self._changed(box, tid)
+                return 200, self._thread(box, tid)
             if path == "history":
                 since = int(one("startHistoryId"))
-                if self.history and since < self.history[0][0] - 1:
+                if box.history and since < box.history[0][0] - 1:
                     raise KeyError("history")
-                got = [{"id": str(h), "messages": [{"id": "", "threadId": t}]} for h, t in self.history if h > since]
-                return 200, {"history": got, "historyId": str(self.hid)}
+                got = [{"id": str(h), "messages": [{"id": "", "threadId": t}]} for h, t in box.history if h > since]
+                return 200, {"history": got, "historyId": str(box.hid)}
             if path == "messages/send":
-                m = self.put_raw(unb64(body["raw"]), ["SENT"], body.get("threadId", ""))
+                m = self.put_raw(unb64(body["raw"]), ["SENT"], body.get("threadId", ""), user)
                 return 200, {"id": m["id"], "threadId": m["threadId"], "labelIds": m["labelIds"]}
             if parts[0] == "messages" and len(parts) == 4 and parts[2] == "attachments":
-                data = self.atts[parts[3]]
+                data = box.atts[parts[3]]
                 return 200, {"size": len(data), "data": b64(data)}
             if path == "drafts" and method == "GET":
-                return 200, {"drafts": [{"id": d, "message": {"id": mid, "threadId": self.messages[mid]["threadId"]}}
-                                        for d, mid in self.drafts.items()]}
+                return 200, {"drafts": [{"id": d, "message": {"id": mid, "threadId": box.messages[mid]["threadId"]}}
+                                        for d, mid in box.drafts.items()]}
             if path == "drafts" and method == "POST" or parts[0] == "drafts" and method == "PUT":
                 msg = body["message"]
-                did = parts[1] if len(parts) == 2 else f"r{len(self.drafts) + 1}"
-                old = self.drafts.get(did)
+                did = parts[1] if len(parts) == 2 else f"r{box.prefix}{len(box.drafts) + 1}"
+                old = box.drafts.get(did)
                 tid = msg.get("threadId", "")
                 if old:
-                    tid = tid or self.messages[old]["threadId"]
-                    del self.messages[old]
-                m = self.put_raw(unb64(msg["raw"]), ["DRAFT"], tid)
-                self.drafts[did] = m["id"]
+                    tid = tid or box.messages[old]["threadId"]
+                    del box.messages[old]
+                m = self.put_raw(unb64(msg["raw"]), ["DRAFT"], tid, user)
+                box.drafts[did] = m["id"]
                 return 200, {"id": did, "message": {"id": m["id"], "threadId": m["threadId"]}}
             if parts[0] == "drafts" and method == "DELETE":
-                mid = self.drafts.pop(parts[1])
-                tid = self.messages.pop(mid)["threadId"]
-                self._changed(tid)
+                mid = box.drafts.pop(parts[1])
+                tid = box.messages.pop(mid)["threadId"]
+                self._changed(box, tid)
                 return 204, None
             raise KeyError(path)

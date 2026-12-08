@@ -3,10 +3,12 @@
 `galaxia.run()` serves it: the user's Gmail in a panel, used in the style of Superhuman, with AI done by the app's own
 agent, and tools for any agent attached to it.
 
-Where the mail is: a provider (providers/): `google` (Gmail's REST API, signed in with the user's own OAuth client:
-providers/google.py) or `sample` (a made-up mailbox: GALAXIA_MAIL_PROVIDER=sample). One provider serves every
-gatherer, and one cache (store.py: mail.db in the app's data folder). Each gatherer has one instance -- its panel --
-and the agents attached to it.
+Where the mail is: accounts, any number, each a mailbox with a provider of its own (providers/): `google` (Gmail's REST
+API, each account signed in with the same OAuth client of the user's own: providers/google.py) or `sample` (made-up
+mailboxes: GALAXIA_MAIL_PROVIDER=sample). Each account syncs, reconnects and says its state on its own; one account
+expiring or offline never stops the others. One cache (store.py: mail.db in the app's data folder) keeps each thread
+with its account. The accounts serve every gatherer; each gatherer has one instance -- its panel -- and the agents
+attached to it. (Mail from before accounts -- one mailbox -- becomes the first account on its first start.)
 
     sync              the mailbox read again by polling (Gmail's history.list) every SYNC_EVERY seconds while the
                       platform runs, and on the "sync" schedule (every minute; it also starts the backend)
@@ -31,9 +33,10 @@ Mail never sends on an agent's behalf: only the user's Send in the panel sends.
 
 Its panel's requests, each a route (the panel's galaxia.request): GET state, list, thread, contact, contacts,
 attachment, searches, setup; POST act, view, send, unsend, upload, draft/save, draft/delete, draft/settle, ai/write,
-ai/ask, settings, images, connect, disconnect, notified, undo_agent, scheduled/cancel, label/create, sync,
-sample/deliver (the sample provider only). What the panels are told: {kind: status | threads | new | draft | held |
-sent | written | answer | activity | settings | triaging | counts}."""
+ai/ask, settings, images, connect (an account added, or signed in again), disconnect (every account), account/remove,
+account/update, account/default, notified, undo_agent, scheduled/cancel, label/create, sync, sample/deliver and
+sample/reset (the sample provider only). What the panels are told: {kind: status | threads | new | draft | held |
+sent | written | answer | activity | settings | triaging | counts | labels | accounts}."""
 
 import json
 import os
@@ -59,6 +62,8 @@ AGENT_ENV = "GALAXIA_MAIL_AGENT"          # "off": the app's own agent never sta
 CREDENTIALS = "credentials.json"
 VIEW_SETTLE = 2.0
 SYNC_EVERY = 30.0
+RETRY_EVERY = 60.0             # seconds: an account offline, signed out or failing is tried again at most this often
+ACCOUNT_COLORS = ("#1a73e8", "#e8710a", "#188038", "#9334e6", "#d93025", "#b06000", "#12839a", "#c5221f")
 TICK = 5.0
 TRIAGE_FIRST = 8.0
 TRIAGE_EVERY = 180.0
@@ -90,11 +95,13 @@ SYSTEM_SHOWN = {"INBOX": "Inbox", "SENT": "Sent", "DRAFT": "Drafts", "SPAM": "Sp
                 "STARRED": "Starred", "IMPORTANT": "Important", "UNREAD": "Unread"}
 DEFAULTS = {"ai": {f: True for f in AI_FEATURES}, "summary_in_list": True, "tell_agents": "important",
             "undo_seconds": 10, "signature": "", "vips": [], "images": "ask", "splits": [], "notify": True}
+# ("signature": the default account's, as a setting; each account has its own: account/update)
 
 
 def setup(galaxia, provider=None) -> "Mail":
     """Mail's handlers, registered on `galaxia` -> what it keeps (Mail), for its program to stop and a test to look
-    into. `provider`: the mailbox, a test's own (else the environment's choice: providers.chosen)."""
+    into. `provider`: a test's own mailbox, or a list of them (one account each, in order) -- else the accounts kept,
+    on the environment's provider (providers.chosen)."""
     app = Mail(galaxia, provider)
 
     @galaxia.instances.on_open
@@ -168,7 +175,7 @@ def setup(galaxia, provider=None) -> "Mail":
     @galaxia.requests.get("list")
     def list_route(here, q):
         return app.list_view(str(q.get("view") or "split:important"), fresh=bool(q.get("fresh")),
-                             most=_int(q.get("most"), 100))
+                             most=_int(q.get("most"), 100), account=str(q.get("account") or "") or None)
 
     @galaxia.requests.get("thread")
     def thread_route(here, q):
@@ -219,11 +226,13 @@ def setup(galaxia, provider=None) -> "Mail":
     @galaxia.requests.post("draft/save")
     def draft_save(here, body):
         b = _object(body)
-        return app.save_draft(_object(b.get("compose")), str(b.get("draft_id") or ""))
+        return app.save_draft(_object(b.get("compose")), str(b.get("draft_id") or ""),
+                              str(b.get("draft_account") or ""))
 
     @galaxia.requests.post("draft/delete")
     def draft_delete(here, body):
-        app.delete_draft(str(_object(body).get("draft_id") or ""))
+        b = _object(body)
+        app.delete_draft(str(b.get("draft_id") or ""), str(b.get("account") or ""))
         return {"ok": True}
 
     @galaxia.requests.post("draft/settle")
@@ -256,6 +265,19 @@ def setup(galaxia, provider=None) -> "Mail":
     def disconnect_route(here, body):
         return {"setup": app.disconnect()}
 
+    @galaxia.requests.post("account/remove")
+    def account_remove(here, body):
+        return {"setup": app.remove_account(str(_object(body).get("account") or ""))}
+
+    @galaxia.requests.post("account/update")
+    def account_update(here, body):
+        b = _object(body)
+        return {"setup": app.update_account(str(b.get("account") or ""), b)}
+
+    @galaxia.requests.post("account/default")
+    def account_default(here, body):
+        return {"setup": app.set_default(str(_object(body).get("account") or ""))}
+
     @galaxia.requests.post("notified")
     def notified_route(here, body):
         app.seen(str(_object(body).get("thread") or ""))
@@ -271,7 +293,8 @@ def setup(galaxia, provider=None) -> "Mail":
 
     @galaxia.requests.post("label/create")
     def label_create(here, body):
-        return {"label": app.create_label(str(_object(body).get("name") or ""))}
+        b = _object(body)
+        return {"label": app.create_label(str(b.get("name") or ""), str(b.get("account") or "") or None)}
 
     @galaxia.requests.post("sync")
     def sync_now(here, body):
@@ -291,23 +314,38 @@ def setup(galaxia, provider=None) -> "Mail":
     return app
 
 
+class Account:
+    """One mailbox the user signed in to (or a sample one): its provider and its state. What Mail keeps of it -- its
+    address, the name and colour the user gives it, its signature -- is in the settings ("accounts"); its threads are
+    kept with its key."""
+
+    def __init__(self, key: str, provider=None):
+        self.key = key
+        self.provider = provider
+        self.status = "connecting" if provider is not None else "expired"   # connecting | connected | expired |
+        self.error = ""                                                      # offline | error
+        self.last_sync = 0.0
+        self.last_try = 0.0
+        self.labels: List[dict] = []
+        self.send_as: List[dict] = []
+        self.drafts_cache: Optional[Tuple[float, List[dict]]] = None
+
+
 class Mail:
-    """What the backend keeps (module doc): the provider and its state, the cache, what each panel has open, the
+    """What the backend keeps (module doc): the accounts and their providers, the cache, what each panel has open, the
     AI's work in flight -- and the `galaxia` object, to reach its instances unasked."""
 
     def __init__(self, galaxia, provider=None):
         self.galaxia = galaxia
         self.folder = galaxia.data.folder()
         self.store = Store(os.path.join(self.folder, "mail.db"))
-        self.kind = provider.name if provider is not None else chosen()
-        self.provider = provider
-        self.status = "off"          # off | connecting | connected | expired | offline | error
-        self.error = ""
-        self.account: Dict[str, str] = self.store.setting("account", {}) or {}
-        self.labels: List[dict] = self.store.setting("labels", []) or []
-        self.last_sync = 0.0
+        given = list(provider) if isinstance(provider, (list, tuple)) else [provider] if provider is not None else []
+        self._given = given
+        self.kind = given[0].name if given else chosen()
+        self.accounts: Dict[str, Account] = {}
+        self.sign_error = ""
         self._lock = threading.RLock()
-        self._sync_lock = threading.Lock()
+        self._sync_lock = threading.RLock()
         self._stop = threading.Event()
         self._wake = threading.Event()
         self._signing = None
@@ -332,20 +370,77 @@ class Mail:
     # -- running
 
     def start(self) -> None:
-        if self.provider is None:
-            if self.kind == "sample":
-                from galaxia_mail.providers.sample import Sample
-                self.provider = Sample(self.folder)
-            else:
-                kept = self._kept()
-                if kept and kept.get("refresh_token"):
-                    self._open_google(kept)
-        if self.provider is not None:
-            self.status = "connecting"
+        self._migrate()
+        metas = self._metas()
+        if self._given:                                   # (a test's own mailboxes: one account each, in order)
+            for i, p in enumerate(self._given):
+                if i >= len(metas):
+                    metas.append(self._new_meta(metas, box=getattr(p, "box", "")))
+                self.accounts[metas[i]["key"]] = Account(metas[i]["key"], p)
+            self._save_metas(metas)
+        elif self.kind == "sample":
+            from galaxia_mail.providers.sample import Sample
+            if not metas and not self.store.setting("accounts_made"):
+                metas = self._sample_metas()
+                self._save_metas(metas)
+            for meta in metas:
+                self.accounts[meta["key"]] = Account(meta["key"], Sample(self.folder, box=meta.get("box") or "work"))
+        else:
+            kept = self._kept() or {}
+            for meta in metas:
+                a = Account(meta["key"])
+                self.accounts[meta["key"]] = a
+                tok = (kept.get("accounts") or {}).get(meta["key"]) or {}
+                if tok.get("refresh_token") and kept.get("client"):
+                    self._open_google(a, kept["client"], tok)
+                else:
+                    a.error = "Signed out: sign in again."
+        self.store.set_setting("accounts_made", True)
+        if self.accounts and self.store.setting("default_account") not in self.accounts:
+            self.store.set_setting("default_account", next(iter(self.accounts)))
+        for a in self.accounts.values():
+            a.labels = self.store.setting(f"labels:{a.key}", []) or []
+            a.send_as = self.store.setting(f"send_as:{a.key}", []) or []
         for target, name in ((self._sync_loop, "mail-sync"), (self._tick_loop, "mail-tick")):
             t = threading.Thread(target=target, name=name, daemon=True)
             t.start()
             self._threads.append(t)
+
+    def _migrate(self) -> None:
+        """Mail from before accounts -- one mailbox: its cache, its settings and its sign-in -- made the first
+        account's."""
+        if self.store.setting("accounts") is not None:
+            return
+        old = self.store.setting("account", {}) or {}
+        kept = self._kept() or {}
+        had = bool(old.get("address") or self.store.setting("cursor") or self.store.all_ids("") or
+                   kept.get("refresh_token"))
+        if kept.get("refresh_token") or (kept.get("client") and "accounts" not in kept):
+            tok = {k: kept.pop(k) for k in ("refresh_token", "token", "expiry", "scopes") if k in kept}
+            kept["accounts"] = {"a1": tok} if tok.get("refresh_token") else {}
+            self._keep(kept)
+        if not had:
+            return
+        settings = self.store.setting("settings", {}) or {}
+        meta = {"key": "a1", "address": (old.get("address") or "").lower(), "name": old.get("name") or "",
+                "label": "", "color": ACCOUNT_COLORS[0], "signature": str(settings.get("signature") or ""),
+                "box": "work" if self.kind == "sample" else ""}
+        if self.kind == "sample":                         # (the sample made again, in boxes: its old cache dropped)
+            self.store.drop_account("")
+            meta["address"] = ""
+        else:
+            self.store.give_account("a1")
+            for k in ("cursor", "labels", "labels_at"):
+                v = self.store.setting(k)
+                if v is not None:
+                    self.store.set_setting(f"{k}:a1", v)
+        for k in ("cursor", "labels", "labels_at", "account"):
+            self.store._do("DELETE FROM settings WHERE k = ?", (k,))
+        metas = [meta]
+        if self.kind == "sample":
+            metas = self._sample_metas()
+        self._save_metas(metas)
+        self.store.set_setting("default_account", "a1")
 
     def stop(self) -> None:
         self._stop.set()
@@ -359,8 +454,9 @@ class Mail:
             self._signing.stop()
         for t in self._threads:
             t.join(timeout=5)
-        if self.provider is not None:
-            self.provider.close()
+        for a in list(self.accounts.values()):
+            if a.provider is not None:
+                a.provider.close()
         self.store.close()
 
     def kick(self) -> None:
@@ -391,10 +487,10 @@ class Mail:
             if self._stop.is_set():
                 return
             try:
-                self.sync()
-            except Exception as exc:             # (never the loop's end)
-                self._set_status("error", f"{exc.__class__.__name__}: {exc}")
-            wait = self.sync_every if self.status in ("connected", "off") else min(self.sync_every * 2, 120.0)
+                self.sync(due_only=True)
+            except Exception:                    # (never the loop's end)
+                pass
+            wait = self.sync_every
 
     def _tick_loop(self) -> None:
         while not self._stop.wait(TICK):
@@ -402,6 +498,135 @@ class Mail:
                 self.tick()
             except Exception:
                 pass
+
+    # -- the accounts
+
+    def _metas(self) -> List[dict]:
+        return [dict(x) for x in (self.store.setting("accounts") or []) if isinstance(x, dict) and x.get("key")]
+
+    def _save_metas(self, metas: List[dict]) -> None:
+        self.store.set_setting("accounts", metas)
+
+    def meta(self, key: str) -> dict:
+        return next((x for x in self._metas() if x["key"] == key), {"key": key, "address": "", "name": "",
+                                                                     "label": "", "color": ACCOUNT_COLORS[0],
+                                                                     "signature": ""})
+
+    def _update_meta(self, key: str, **fields) -> dict:
+        with self._lock:
+            metas = self._metas()
+            for x in metas:
+                if x["key"] == key:
+                    x.update(fields)
+            self._save_metas(metas)
+        return self.meta(key)
+
+    def _new_meta(self, metas: List[dict], address: str = "", name: str = "", box: str = "") -> dict:
+        used = {x.get("color") for x in metas}
+        n = max([int(x["key"][1:]) for x in metas if re.fullmatch(r"a\d+", x["key"])] + [0]) + 1
+        color = next((c for c in ACCOUNT_COLORS if c not in used), ACCOUNT_COLORS[(n - 1) % len(ACCOUNT_COLORS)])
+        label = ""
+        if box:
+            from galaxia_mail.providers.sample import BOXES
+            label = BOXES.get(box, {}).get("label", "")
+        return {"key": f"a{n}", "address": address.lower(), "name": name, "label": label, "color": color,
+                "signature": "", "box": box}
+
+    def _sample_metas(self) -> List[dict]:
+        from galaxia_mail.providers.sample import BOXES
+        metas: List[dict] = []
+        for box in ("work", "personal"):
+            meta = self._new_meta(metas, BOXES[box]["me"]["address"], BOXES[box]["me"]["name"], box)
+            metas.append(meta)
+        return metas
+
+    def default_key(self) -> str:
+        d = self.store.setting("default_account", "") or ""
+        return d if d in self.accounts else next(iter(self.accounts), "")
+
+    def shown_name(self, key: str) -> str:
+        """An account as the user names it: the name they gave it, else its address."""
+        meta = self.meta(key)
+        return meta.get("label") or meta.get("address") or "an account"
+
+    def many(self) -> bool:
+        return len(self.accounts) > 1
+
+    def find_account(self, ref) -> Account:
+        """An account by its key, its address (or one it sends from), or the name the user gave it."""
+        ref = str(ref or "").strip().lower()
+        if not self.accounts:
+            raise Invalid("Mail isn't connected yet: ask the user to sign in to Google in the Mail panel.")
+        if not ref:
+            return self.accounts[self.default_key()]
+        for key, a in self.accounts.items():
+            meta = self.meta(key)
+            names = {key.lower(), (meta.get("address") or "").lower(), (meta.get("label") or "").lower()}
+            names |= {x["address"].lower() for x in a.send_as}
+            if ref in names - {""}:
+                return a
+        raise Invalid(f"No account {ref!r}: the user's accounts are " +
+                      ", ".join(self.meta(k).get("address") or k for k in self.accounts) + ".")
+
+    def _scope(self, account) -> Optional[List[str]]:
+        """The accounts a list or a tool covers: one (by key, address or name), or None for every account."""
+        if account in (None, "", "all"):
+            return None
+        return [self.find_account(account).key]
+
+    def acct_of(self, tid: str) -> Optional[Account]:
+        key = self.store.account_of(tid)
+        if key is None:
+            m = self.store.message(tid)
+            key = self.store.account_of(m["thread_id"]) if m else None
+        return self.accounts.get(key or "")
+
+    def _connected(self, keys: Optional[List[str]] = None) -> List[Account]:
+        return [a for k, a in self.accounts.items() if a.provider is not None and (keys is None or k in keys)]
+
+    def _mine(self) -> set:
+        """Every address the user has here: each account's, and each it sends from."""
+        out = set()
+        for key, a in self.accounts.items():
+            addr = (self.meta(key).get("address") or "").lower()
+            if addr:
+                out.add(addr)
+            out |= {x["address"].lower() for x in a.send_as}
+        return out
+
+    # (what one account says, for code and tests from before accounts: the default account's)
+    @property
+    def status(self) -> str:
+        sts = [a.status for a in self.accounts.values()]
+        if not sts:
+            return "off"
+        if len(set(sts)) == 1:
+            return sts[0]
+        return "connected" if "connected" in sts else sts[0]
+
+    @property
+    def error(self) -> str:
+        a = self.accounts.get(self.default_key())
+        return self.sign_error or (a.error if a else "")
+
+    @property
+    def account(self) -> Dict[str, str]:
+        meta = self.meta(self.default_key()) if self.accounts else {}
+        return {"address": meta.get("address", ""), "name": meta.get("name", "")} if meta.get("address") else {}
+
+    @property
+    def provider(self):
+        a = self.accounts.get(self.default_key())
+        return a.provider if a else None
+
+    @property
+    def labels(self) -> List[dict]:
+        a = self.accounts.get(self.default_key())
+        return a.labels if a else []
+
+    @property
+    def last_sync(self) -> float:
+        return max([a.last_sync for a in self.accounts.values()] + [0.0])
 
     # -- the connection
 
@@ -420,23 +645,37 @@ class Mail:
             json.dump(kept, f)
         os.chmod(path, 0o600)
 
-    def _open_google(self, kept: dict) -> None:
+    def _open_google(self, a: Account, client: dict, tok: dict) -> None:
         from galaxia_mail.providers import google
         if not google.available():
-            self._set_status("error", "Google's sign-in libraries (google-auth, google-auth-oauthlib) aren't "
-                                      "installed for Mail.")
+            a.status, a.error = "error", ("Google's sign-in libraries (google-auth, google-auth-oauthlib) aren't "
+                                          "installed for Mail.")
             return
 
         def refreshed(new: dict) -> None:
-            had = self._kept() or {}
-            self._keep({**had, **new})
-        self.provider = google.Gmail(kept, on_refresh=refreshed)
+            with self._lock:
+                kept = self._kept() or {}
+                if a.key in (kept.get("accounts") or {}):
+                    kept["accounts"][a.key] = {k: new.get(k) for k in ("refresh_token", "token", "expiry", "scopes")}
+                    self._keep(kept)
+        a.provider = google.Gmail({"client": client, **tok}, on_refresh=refreshed)
+        a.status, a.error = "connecting", ""
 
-    def _set_status(self, status: str, error: str = "") -> None:
-        changed = (status, error) != (self.status, self.error)
-        self.status, self.error = status, error
+    def _set_status(self, a: Account, status: str, error: str = "") -> None:
+        changed = (status, error) != (a.status, a.error)
+        a.status, a.error = status, error
         if changed:
             self.tell_panels({"kind": "status", "setup": self.setup()})
+
+    def _acct_state(self, a: Account) -> dict:
+        meta = self.meta(a.key)
+        own = [lb for lb in a.labels if lb.get("type") == "user"]
+        send_as = a.send_as or ([{"address": meta.get("address", ""), "name": meta.get("name", ""), "primary": True,
+                                  "default": True, "signature": ""}] if meta.get("address") else [])
+        return {"key": a.key, "address": meta.get("address", ""), "name": meta.get("name", ""),
+                "label": meta.get("label", ""), "shown": self.shown_name(a.key), "color": meta.get("color", ""),
+                "signature": meta.get("signature", ""), "status": a.status, "error": a.error,
+                "last_sync": a.last_sync, "labels": own, "send_as": send_as, "default": a.key == self.default_key()}
 
     def setup(self) -> dict:
         kept = self._kept() or {}
@@ -445,16 +684,23 @@ class Mail:
         if self.kind == "google":
             from galaxia_mail.providers import google
             google_ready = google.available()
+        more = []
+        if self.kind == "sample":
+            from galaxia_mail.providers.sample import BOXES
+            have = {self.meta(k).get("box") for k in self.accounts}
+            more = [b for b in BOXES if b not in have]
         return {"status": self.status, "error": self.error, "account": self.account, "provider": self.kind,
                 "last_sync": self.last_sync, "signing_in": self._signing is not None and not self._signing.finished,
                 "client": client[:12] + "…" if client else "", "google_ready": google_ready,
-                "ai_error": self.agent_error}
+                "ai_error": self.agent_error, "accounts": [self._acct_state(a) for a in self.accounts.values()],
+                "default": self.default_key(), "sign_error": self.sign_error, "sample_more": more}
 
     def sign_in(self, ask: dict) -> dict:
-        """The user's OAuth client (pasted, or the one kept) and a sign-in started: the consent page's URL, for the
-        panel to open in a browser tab; the backend's loopback listener takes Google's answer."""
+        """An account added -- or signed in again (Google answers for an address Mail has) -- with the user's OAuth
+        client (pasted, or the one kept): the consent page's URL, for the panel to open in a browser tab; the
+        backend's loopback listener takes Google's answer. On the sample: the next made-up account, at once."""
         if self.kind == "sample":
-            raise Refused("This Mail runs on the sample mailbox.")
+            return self._sample_add()
         from galaxia_mail.providers import google
         if not google.available():
             raise Refused("Google's sign-in libraries (google-auth, google-auth-oauthlib) aren't installed for Mail. "
@@ -477,144 +723,308 @@ class Mail:
             home = os.path.realpath(self.galaxia.data.home())
         except GalaxiaError:
             pass
+        self.sign_error = ""
 
         def done(new: Optional[dict], error: str) -> None:
             if new is None:
-                self._set_status("expired" if kept.get("refresh_token") else "off", error)
+                self.sign_error = error
+                self.tell_panels({"kind": "status", "setup": self.setup()})
                 return
-            self._keep({**new, "home": home})
-            if self.provider is not None:
-                self.provider.close()
-            self.provider = None
-            self._open_google(new)
-            self.store.set_setting("cursor", "")
-            self.account = {}
-            self._set_status("connecting")
-            self.kick()
+            tok = {k: new.get(k) for k in ("refresh_token", "token", "expiry", "scopes")}
+            try:
+                info = google.Gmail({"client": client, **tok}).account()
+            except ProviderError as exc:
+                self.sign_error = f"Signed in, but Gmail couldn't be read: {exc}"
+                self.tell_panels({"kind": "status", "setup": self.setup()})
+                return
+            self._signed_in(client, tok, info, home)
 
-        if not kept.get("refresh_token"):
-            self._keep({"client": client, "home": home})
+        if not kept.get("client") or text:
+            self._keep({**kept, "client": client, "home": home, "accounts": kept.get("accounts") or {}})
         self._signing = google.SignIn(client, done)
         self.tell_panels({"kind": "status", "setup": self.setup()})
         return {"auth_url": self._signing.url, "setup": self.setup()}
 
+    def _signed_in(self, client: dict, tok: dict, info: dict, home: str) -> None:
+        """A sign-in's tokens kept for its address: a new account, or one Mail has signed in again."""
+        address = (info.get("address") or "").lower()
+        with self._lock:
+            metas = self._metas()
+            meta = next((x for x in metas if x.get("address") == address), None)
+            if meta is None:
+                meta = self._new_meta(metas, address, info.get("name") or "")
+                metas.append(meta)
+                self._save_metas(metas)
+            kept = self._kept() or {}
+            kept["client"], kept["home"] = client, home
+            kept.setdefault("accounts", {})[meta["key"]] = tok
+            self._keep(kept)
+            a = self.accounts.get(meta["key"]) or Account(meta["key"])
+            if a.provider is not None:
+                a.provider.close()
+            self._open_google(a, client, tok)
+            self.accounts[meta["key"]] = a
+            if not self.store.setting("default_account"):
+                self.store.set_setting("default_account", meta["key"])
+        self.sign_error = ""
+        self.tell_panels({"kind": "status", "setup": self.setup()})
+        self.kick()
+
+    def _sample_add(self) -> dict:
+        from galaxia_mail.providers.sample import BOXES, Sample
+        with self._lock:
+            metas = self._metas()
+            have = {x.get("box") for x in metas}
+            box = next((b for b in BOXES if b not in have), None)
+            if box is None:
+                raise Refused("Every sample account is here already.")
+            meta = self._new_meta(metas, BOXES[box]["me"]["address"], BOXES[box]["me"]["name"], box)
+            self._save_metas(metas + [meta])
+            self.accounts[meta["key"]] = Account(meta["key"], Sample(self.folder, box=box))
+            if not self.store.setting("default_account"):
+                self.store.set_setting("default_account", meta["key"])
+        self.sync()
+        self.tell_panels({"kind": "status", "setup": self.setup(), "counts": self.counts()})
+        return {"auth_url": "", "added": meta["key"], "setup": self.setup()}
+
+    def remove_account(self, ref: str) -> dict:
+        """An account signed out of Mail: its sign-in forgotten and its cache deleted (its threads, what the AI said
+        of them, snoozes, reminders, messages held to send, agents' drafts). The last one: credentials.json deleted."""
+        a = self.find_account(ref) if ref else None
+        if a is None:
+            raise Invalid("Which account?")
+        with self._sync_lock:
+            with self._lock:
+                if a.provider is not None:
+                    if hasattr(a.provider, "forget"):
+                        a.provider.forget()
+                    a.provider.close()
+                self.accounts.pop(a.key, None)
+                self._save_metas([x for x in self._metas() if x["key"] != a.key])
+                if self.store.setting("default_account") == a.key:
+                    self.store.set_setting("default_account", next(iter(self.accounts), ""))
+                kept = self._kept()
+                if kept is not None:
+                    (kept.get("accounts") or {}).pop(a.key, None)
+                    if not self.accounts:
+                        try:
+                            os.remove(os.path.join(self.folder, CREDENTIALS))
+                        except OSError:
+                            pass
+                    else:
+                        self._keep(kept)
+                gone = set(self.store.drop_account(a.key))
+                self._queue = [t for t in self._queue if t not in gone]
+                for tid in gone:
+                    self._triaging.pop(tid, None)
+                for h in self.store.holding():
+                    if (h["data"].get("compose") or {}).get("account") == a.key:
+                        t = self._send_timers.pop(h["id"], None)
+                        if t is not None:
+                            t.cancel()
+                        self.store.set_held(h["id"], state="cancelled")
+                for d in self.store.drafts():
+                    if (d["data"].get("account") or "") == a.key:
+                        self.store.set_draft(d["id"], status="discarded", done=time.time())
+                for k in ("cursor", "labels", "labels_at", "send_as"):
+                    self.store._do("DELETE FROM settings WHERE k = ?", (f"{k}:{a.key}",))
+        self.tell_panels({"kind": "status", "setup": self.setup(), "counts": self.counts(), "removed": a.key})
+        return self.setup()
+
     def disconnect(self) -> dict:
-        """Signed out: the tokens and client forgotten (credentials.json deleted) and the cached mail with them."""
+        """Signed out of every account: the tokens and client forgotten (credentials.json deleted) and the cached
+        mail with them."""
         if self.kind == "sample":
             raise Refused("This Mail runs on the sample mailbox.")
         if self._signing is not None:
             self._signing.stop()
             self._signing = None
+        for key in list(self.accounts):
+            self.remove_account(key)
         with self._sync_lock:
-            if self.provider is not None:
-                self.provider.close()
-            self.provider = None
             try:
                 os.remove(os.path.join(self.folder, CREDENTIALS))
             except OSError:
                 pass
             for tid in self.store.all_ids():
                 self.store.drop_thread(tid)
-            self.store.set_setting("cursor", "")
-            self.store.set_setting("account", {})
-            self.account = {}
-            self.last_sync = 0.0
-        self._set_status("off", "")
+        self.sign_error = ""
+        self.tell_panels({"kind": "status", "setup": self.setup()})
+        return self.setup()
+
+    def update_account(self, ref: str, ask: dict) -> dict:
+        """What the user calls an account (`name`), its `color` and its `signature`."""
+        a = self.find_account(ref) if ref else None
+        if a is None:
+            raise Invalid("Which account?")
+        fields = {}
+        if "name" in ask:
+            fields["label"] = " ".join(str(ask["name"] or "").split())[:40]
+        if "color" in ask:
+            c = str(ask["color"] or "")
+            if not re.fullmatch(r"#[0-9a-fA-F]{6}", c):
+                raise Invalid("color: #rrggbb")
+            fields["color"] = c.lower()
+        if "signature" in ask:
+            fields["signature"] = str(ask["signature"] or "")[:2000]
+        if not fields:
+            raise Invalid("Change its name, color or signature.")
+        self._update_meta(a.key, **fields)
+        self.tell_panels({"kind": "status", "setup": self.setup()})
+        return self.setup()
+
+    def set_default(self, ref: str) -> dict:
+        a = self.find_account(ref) if ref else None
+        if a is None:
+            raise Invalid("Which account?")
+        self.store.set_setting("default_account", a.key)
+        self.tell_panels({"kind": "status", "setup": self.setup()})
         return self.setup()
 
     # -- sync
 
-    def sync(self, full: bool = False) -> None:
-        p = self.provider
-        if p is None:
-            if self.status not in ("off", "expired", "error"):
-                self._set_status("off")
-            return
+    def sync(self, full: bool = False, due_only: bool = False) -> None:
+        """Every account read again (what changed since its cursor; all of it the first time). `due_only` (the
+        loop's): an account offline, signed out or failing only once RETRY_EVERY has passed."""
+        changed: List[str] = []
         with self._sync_lock:
-            try:
-                if not self.account.get("address"):
-                    self.account = p.account()
-                    self.store.set_setting("account", self.account)
-                if not self.labels or time.time() - (self.store.setting("labels_at", 0) or 0) > 600:
-                    self.labels = p.labels()
-                    self.store.set_setting("labels", self.labels)
-                    self.store.set_setting("labels_at", time.time())
-                cursor = self.store.setting("cursor", "")
-                changed: List[str] = []
-                first = not cursor or full
-                if not first:
-                    try:
-                        tids, cursor = p.changes(cursor)
-                        for tid in tids:
-                            if self._refetch(tid, live=True):
-                                changed.append(tid)
-                    except HistoryGone:
-                        first = True
-                if first:
-                    cursor = p.cursor()
-                    for label, most in (("INBOX", FIRST_FILL), ("SENT", 30), ("STARRED", 30), ("DRAFT", 30)):
-                        changed += self._fill(labels=[label], most=most)
-                    self._seed_contacts()
-                    self._queue_untriaged()
-                self.store.set_setting("cursor", cursor)
+            for a in list(self.accounts.values()):
+                if a.key not in self.accounts:
+                    continue
+                if due_only and a.status not in ("connected", "connecting") and \
+                        time.time() - a.last_try < RETRY_EVERY:
+                    continue
+                changed += self._sync_account(a, full)
+            if self.accounts:
                 self._fill_query_splits()
-                self.last_sync = time.time()
-                self._set_status("connected")
-            except Offline as exc:
-                self._set_status("offline", str(exc))
-                return
-            except AuthExpired as exc:
-                self._set_status("expired", str(exc))
-                return
-            except ProviderError as exc:
-                self._set_status("error", str(exc))
-                return
         if changed:
             self.tell_panels({"kind": "threads", "rows": [self.row(t) for t in self.store.threads(changed)],
                               "counts": self.counts()})
         else:
             self.tell_panels({"kind": "synced", "at": self.last_sync})
 
-    def _fill(self, query: str = "", labels: Iterable[str] = (), most: int = 50) -> List[str]:
-        """The threads a list holds, fetched where the cache's are out of date -> their ids, newest first."""
-        got, _ = self.provider.list_threads(query, list(labels), most)
+    def _sync_account(self, a: Account, full: bool = False) -> List[str]:
+        p = a.provider
+        a.last_try = time.time()
+        if p is None:
+            if a.status not in ("expired", "error"):
+                self._set_status(a, "expired", "Signed out: sign in again.")
+            return []
+        changed: List[str] = []
+        try:
+            meta = self.meta(a.key)
+            if not meta.get("address"):
+                info = p.account()
+                self._update_meta(a.key, address=(info.get("address") or "").lower(),
+                                  name=info.get("name") or meta.get("name") or "")
+            if not a.labels or time.time() - (self.store.setting(f"labels_at:{a.key}", 0) or 0) > 600:
+                a.labels = p.labels()
+                self.store.set_setting(f"labels:{a.key}", a.labels)
+                self.store.set_setting(f"labels_at:{a.key}", time.time())
+                try:
+                    a.send_as = p.send_as()
+                except ProviderError:
+                    a.send_as = a.send_as or []
+                self.store.set_setting(f"send_as:{a.key}", a.send_as)
+            cursor = self.store.setting(f"cursor:{a.key}", "")
+            first = not cursor or full
+            if not first:
+                try:
+                    tids, cursor = p.changes(cursor)
+                    for tid in tids:
+                        if self._refetch(a, tid, live=True):
+                            changed.append(tid)
+                except HistoryGone:
+                    first = True
+            if first:
+                cursor = p.cursor()
+                for label, most in (("INBOX", FIRST_FILL), ("SENT", 30), ("STARRED", 30), ("DRAFT", 30)):
+                    changed += self._fill(a, labels=[label], most=most)
+                self._seed_contacts()
+                self._queue_untriaged()
+            self.store.set_setting(f"cursor:{a.key}", cursor)
+            a.last_sync = time.time()
+            self._set_status(a, "connected")
+        except Offline as exc:
+            self._set_status(a, "offline", str(exc))
+        except AuthExpired as exc:
+            self._set_status(a, "expired", str(exc))
+        except ProviderError as exc:
+            self._set_status(a, "error", str(exc))
+        return changed
+
+    def _fill(self, a: Account, query: str = "", labels: Iterable[str] = (), most: int = 50) -> List[str]:
+        """The threads one account's list holds, fetched where the cache's are out of date -> their ids, newest
+        first."""
+        got, _ = a.provider.list_threads(query, list(labels), most)
         for tid, hist in got:
-            if self.store.history_of(tid) != hist or not hist:
-                self._refetch(tid, live=False)
+            if self.store.history_of(tid) != hist or not hist or self.store.account_of(tid) != a.key:
+                self._refetch(a, tid, live=False)
         return [tid for tid, _ in got]
 
-    def _refetch(self, tid: str, live: bool) -> bool:
-        """A thread read again into the cache; `live`: new messages in it are new mail (told, notified, sorted)."""
+    def _fill_all(self, keys: Optional[List[str]], query: str = "", labels: Iterable[str] = (),
+                  most: int = 50) -> List[dict]:
+        """A list across the accounts in `keys` (None: all), fetched, newest first. An account that fails is left
+        out (and its state said); all failing: the first's error."""
+        threads, errors, tried = [], [], 0
+        for a in self._connected(keys):
+            tried += 1
+            try:
+                threads += self.store.threads(self._fill(a, query, labels, most))
+            except ProviderError as exc:
+                self._fail(a, exc)
+                errors.append(exc)
+        if errors and len(errors) == tried:
+            raise errors[0]
+        threads.sort(key=lambda t: -_last(t))
+        return threads[:most]
+
+    def _refetch(self, a: Account, tid: str, live: bool) -> bool:
+        """A thread read again into the cache, as `a`'s; `live`: new messages in it are new mail (told, notified,
+        sorted)."""
         old = self.store.thread(tid)
         try:
-            t = self.provider.thread(tid)
+            t = a.provider.thread(tid)
         except NotFoundError:
-            if old is not None:
+            if old is not None and old.get("account") == a.key:
                 self.store.drop_thread(tid)
                 return True
             return False
-        self.store.put_thread(t)
+        self.store.put_thread(t, a.key)
         if not live:
             return True
         had = {m["id"] for m in (old or {}).get("messages", [])}
-        me = (self.account.get("address") or "").lower()
+        mine = self._mine()
         for m in shown_messages(t):
             if m["id"] in had:
                 continue
-            if (m.get("from") or {}).get("address", "").lower() == me:
+            if (m.get("from") or {}).get("address", "").lower() in mine:
                 for p in (m.get("to") or []) + (m.get("cc") or []):
                     self.store.saw(p, wrote=True, at=m.get("date"))
                 continue
             if "INBOX" in m.get("labels", []):
-                self._arrived(t, m)
+                self._arrived(a, self.store.thread(tid), m)
         return True
 
+    def _refetch_any(self, tid: str, live: bool = False) -> bool:
+        """A thread read again from its account -- or, not kept, looked for in each."""
+        a = self.acct_of(tid)
+        if a is not None and a.provider is not None:
+            return self._refetch(a, tid, live)
+        for a in self._connected():
+            try:
+                if self._refetch(a, tid, live):
+                    return True
+            except ProviderError:
+                continue
+        return False
+
     def _seed_contacts(self) -> None:
-        me = (self.account.get("address") or "").lower()
+        mine = self._mine()
         for t in self.store.threads_with(most=400):
             for m in shown_messages(t):
                 frm = m.get("from") or {}
-                if frm.get("address", "").lower() == me:
+                if frm.get("address", "").lower() in mine:
                     for p in (m.get("to") or []) + (m.get("cc") or []):
                         self.store.saw(p, wrote=True, at=m.get("date"))
                 else:
@@ -624,24 +1034,29 @@ class Mail:
         out = {}
         for s in self._settings()["splits"]:
             if s.get("kind") == "query" and s.get("value"):
-                try:
-                    out[s["id"]] = set(self._fill(f"({s['value']}) in:inbox", most=100))
-                except ProviderError:
-                    out[s["id"]] = self._query_splits.get(s["id"], set())
+                got = set()
+                for a in self._connected():
+                    try:
+                        got |= set(self._fill(a, f"({s['value']}) in:inbox", most=100))
+                    except ProviderError:
+                        got |= {t for t in self._query_splits.get(s["id"], set()) if self.store.account_of(t) == a.key}
+                out[s["id"]] = got
         self._query_splits = out
 
     # -- a thread as the list shows it
 
-    def _me(self) -> str:
-        return (self.account.get("address") or "").lower()
+    def _me(self, key: str = "") -> str:
+        """An account's address (by default the default account's)."""
+        return (self.meta(key or self.default_key()).get("address") or "").lower() if self.accounts else ""
 
-    def _label_map(self) -> Dict[str, dict]:
-        return {lb["id"]: lb for lb in self.labels}
+    def _label_map(self, key: str = "") -> Dict[str, dict]:
+        a = self.accounts.get(key or self.default_key())
+        return {lb["id"]: lb for lb in (a.labels if a else [])}
 
     def split_of(self, t: dict, ai: Optional[dict] = None, labels: Optional[set] = None) -> str:
         labels = labels if labels is not None else set(_labels(t))
         msgs = shown_messages(t)
-        senders = {(m.get("from") or {}).get("address", "").lower() for m in msgs}
+        senders = {(m.get("from") or {}).get("address", "").lower() for m in msgs} - self._mine()
         settings = self._settings()
         for s in settings["splits"]:
             v = str(s.get("value") or "").lower().strip()
@@ -671,18 +1086,18 @@ class Mail:
         ai = ai if ai is not None else (self.store.ai(t["id"]) or {})
         snoozes = snoozes if snoozes is not None else self.store.snoozes()
         reminders = reminders if reminders is not None else self.store.reminders()
-        me = self._me()
+        mine = self._mine()
         last = msgs[-1] if msgs else {}
-        inbound = [m for m in msgs if (m.get("from") or {}).get("address", "").lower() != me]
+        inbound = [m for m in msgs if (m.get("from") or {}).get("address", "").lower() not in mine]
         names: List[str] = []
         for m in msgs:
             frm = m.get("from") or {}
-            n = "me" if frm.get("address", "").lower() == me else mime.name_of(frm)
+            n = "me" if frm.get("address", "").lower() in mine else mime.name_of(frm)
             if n and n not in names:
                 names.append(n)
         if names == ["me"] and last:
             names = ["To: " + ", ".join(mime.name_of(p) for p in last.get("to") or [])]
-        lm = self._label_map()
+        lm = self._label_map(t.get("account") or "")
         user_labels = [{"id": x, "name": lm[x]["name"], "color": lm[x].get("color", "")} for x in sorted(labels)
                        if x in lm and lm[x].get("type") == "user"]
         marks = list(ai.get("marks") or []) if self._settings()["ai"].get("labels") else []
@@ -691,7 +1106,8 @@ class Mail:
             marks = ["no_reply"] + [x for x in marks if x != "no_reply"]
         has_draft = any("DRAFT" in (m.get("labels") or []) for m in t.get("messages") or [])
         return {
-            "id": t["id"], "subject": (msgs[0].get("subject") if msgs else "") or "(no subject)",
+            "id": t["id"], "account": t.get("account") or "",
+            "subject": (msgs[0].get("subject") if msgs else "") or "(no subject)",
             "snippet": (last.get("snippet") or " ".join((last.get("text") or "").split())[:160]) if last else "",
             "who": names[:4], "from": (inbound[-1] if inbound else last).get("from") if last else {},
             "count": len(msgs), "unread": "UNREAD" in labels, "starred": "STARRED" in labels,
@@ -710,19 +1126,47 @@ class Mail:
         return [self.row(t, ais.get(t["id"], {}), snoozes, reminders) for t in threads]
 
     def counts(self) -> dict:
+        """The splits' counts (total, unread) and the folders', for every account together and for each
+        ("accounts": {key: the same, and its inbox's unread})."""
         ais = self.store.ais()
-        out = {s: {"total": 0, "unread": 0} for s in self._split_ids()}
-        for t in self.store.threads_with("INBOX", without=("SPAM", "TRASH"), most=2000):
+        ids = self._split_ids()
+
+        def blank():
+            return {"splits": {s: {"total": 0, "unread": 0} for s in ids}, "drafts": 0, "scheduled": 0,
+                    "snoozed": 0, "reminders": 0, "agent_drafts": 0, "unread": 0}
+        every, each = blank(), {k: blank() for k in self.accounts}
+        owner = self.store.accounts_of()
+
+        def add(key, field, n=1):
+            every[field] += n
+            if key in each:
+                each[key][field] += n
+        for t in self.store.threads_with("INBOX", without=("SPAM", "TRASH"), most=4000):
             s = self.split_of(t, ais.get(t["id"]))
-            c = out.setdefault(s, {"total": 0, "unread": 0})
-            c["total"] += 1
-            c["unread"] += int("UNREAD" in _labels(t))
-        reminders = self.store.reminders()
-        return {"splits": out, "drafts": len(self.store.threads_with("DRAFT", most=500)) +
-                len([d for d in self.store.drafts() if not d.get("gmail_id")]),
-                "scheduled": len(self.store.holding("later")), "snoozed": len(self.store.snoozes()),
-                "reminders": len([r for r in reminders.values() if r["state"] == "due"]),
-                "agent_drafts": len(self.store.drafts())}
+            unread = int("UNREAD" in _labels(t))
+            for c in (every, each.get(t.get("account"))):
+                if c is None:
+                    continue
+                x = c["splits"].setdefault(s, {"total": 0, "unread": 0})
+                x["total"] += 1
+                x["unread"] += unread
+                c["unread"] += unread
+        for t in self.store.threads_with("DRAFT", most=500):
+            add(t.get("account"), "drafts")
+        for d in self.store.drafts():
+            key = d["data"].get("account") or self.default_key()
+            add(key, "agent_drafts")
+            if not d.get("gmail_id"):
+                add(key, "drafts")
+        for h in self.store.holding("later"):
+            add((h["data"].get("compose") or {}).get("account") or self.default_key(), "scheduled")
+        for tid in self.store.snoozes():
+            add(owner.get(tid), "snoozed")
+        for tid, r in self.store.reminders().items():
+            if r["state"] == "due":
+                add(owner.get(tid), "reminders")
+        every.pop("unread")
+        return {**every, "accounts": each}
 
     def _split_ids(self) -> List[str]:
         return [s for s, _ in SPLITS] + [s["id"] for s in self._settings()["splits"]]
@@ -736,70 +1180,87 @@ class Mail:
     def state(self, instance: Optional[Instance] = None) -> dict:
         lm = [lb for lb in self.labels if lb.get("type") == "user"]
         return {"setup": self.setup(), "settings": self._settings(), "account": self.account, "labels": lm,
+                "accounts": self.setup()["accounts"], "default": self.default_key(),
                 "splits": self.splits(), "counts": self.counts(), "drafts": [self._shown(d) for d in
                                                                              self.store.drafts()],
                 "activity": self.store.activity(10), "held": self.store.holding("undo"),
                 "searches": self.store.searches(), "triaging": list(self._triaging)}
 
-    def list_view(self, view: str, fresh: bool = False, most: int = 100) -> dict:
-        """A list's rows: `split:<id>` (the inbox's split), a folder (FOLDERS), `label:<id>` or `search:<query>`.
-        Drawn from the cache; `fresh`: the provider asked first."""
+    def list_view(self, view: str, fresh: bool = False, most: int = 100, account=None) -> dict:
+        """A list's rows: `split:<id>` (the inbox's split), a folder (FOLDERS), `label:<account>/<id>` (or
+        `label:<id>`, the default account's) or `search:<query>` -- of one account (`account`) or of all of them.
+        Drawn from the cache; `fresh`: the providers asked first."""
         kind, _, arg = view.partition(":")
-        p = self.provider
+        keys = self._scope(account)
         rows: List[dict] = []
+
+        def mine(t):
+            return keys is None or t.get("account") in keys
         try:
             if kind == "split":
                 ais = self.store.ais()
-                threads = [t for t in self.store.threads_with("INBOX", without=("SPAM", "TRASH"), most=2000)
+                threads = [t for t in self.store.threads_with("INBOX", without=("SPAM", "TRASH"), most=4000,
+                                                              account=keys)
                            if self.split_of(t, ais.get(t["id"])) == arg]
                 return {"view": view, "rows": self.rows(threads[:most])}
             if kind == "inbox":
                 return {"view": view, "rows": self.rows(self.store.threads_with("INBOX", without=("SPAM", "TRASH"),
-                                                                                 most=most))}
+                                                                                 most=most, account=keys))}
             if kind == "scheduled":
-                return {"view": view, "held": self.store.holding("later")}
+                return {"view": view, "held": [h for h in self.store.holding("later") if keys is None or
+                                               ((h["data"].get("compose") or {}).get("account") or
+                                                self.default_key()) in keys]}
             if kind == "snoozed":
                 ids = sorted(self.store.snoozes().items(), key=lambda x: x[1])
-                if fresh and p is not None:
+                if fresh:
                     for tid, _ in ids:
                         if self.store.thread(tid) is None:
-                            self._refetch(tid, live=False)
-                return {"view": view, "rows": self.rows(self.store.threads([tid for tid, _ in ids]))}
+                            self._refetch_any(tid)
+                return {"view": view, "rows": self.rows([t for t in self.store.threads([tid for tid, _ in ids])
+                                                         if mine(t)])}
             if kind == "reminders":
                 rs = self.store.reminders()
                 ids = sorted(rs, key=lambda k: (rs[k]["state"] != "due", rs[k]["due"]))
-                return {"view": view, "rows": self.rows(self.store.threads(ids))}
+                return {"view": view, "rows": self.rows([t for t in self.store.threads(ids) if mine(t)])}
             if kind == "search":
                 q = arg.strip()
                 if not q:
                     return {"view": view, "rows": []}
                 self.store.searched(q)
-                if p is None:
-                    return {"view": view, "rows": self.rows(self.store.find_text(q, most))}
-                ids = self._fill(q, most=min(most, 50))
-                return {"view": view, "rows": self.rows(self.store.threads(ids))}
+                if not self._connected(keys):
+                    return {"view": view, "rows": self.rows(self.store.find_text(q, most, account=keys))}
+                return {"view": view, "rows": self.rows(self._fill_all(keys, q, most=min(most, 50)))}
+            if kind == "label":
+                lkey, _, lid = arg.rpartition("/")
+                lkey = lkey or self.default_key()
+                if keys is not None and lkey not in keys:
+                    return {"view": view, "rows": []}
+                if fresh and lkey in self.accounts and self.accounts[lkey].provider is not None:
+                    a = self.accounts[lkey]
+                    threads = self.store.threads(self._fill(a, "", [lid], most=min(most, 100)))
+                else:
+                    threads = self.store.threads_with(lid, without=("SPAM", "TRASH"), most=most, account=lkey)
+                return {"view": view, "rows": self.rows(threads), "fresh": bool(fresh)}
             label, query, without = {"starred": ("STARRED", "", ()), "sent": ("SENT", "", ("TRASH",)),
                                      "drafts": ("DRAFT", "", ()), "spam": ("SPAM", "", ()),
                                      "trash": ("TRASH", "", ()), "done": ("", DONE_QUERY, ()),
-                                     }.get(kind, (arg if kind == "label" else "", "", ("SPAM", "TRASH")))
-            if kind not in ("starred", "sent", "drafts", "spam", "trash", "done", "label"):
+                                     }.get(kind, ("", "", ()))
+            if kind not in ("starred", "sent", "drafts", "spam", "trash", "done"):
                 raise Invalid(f"no such list: {view}")
-            if fresh and p is not None:
-                ids = self._fill(query, [label] if label else [], most=min(most, 100))
-                threads = self.store.threads(ids)
+            mineset = self._mine()
+            if fresh and self._connected(keys):
+                threads = self._fill_all(keys, query, [label] if label else [], most=min(most, 100))
             elif kind == "done":
-                threads = [t for t in self.store.threads_with(most=600)
+                threads = [t for t in self.store.threads_with(most=600, account=keys)
                            if not set(_labels(t)) & {"INBOX", "SPAM", "TRASH"} and
-                           any((m.get("from") or {}).get("address", "").lower() != self._me()
+                           any((m.get("from") or {}).get("address", "").lower() not in mineset
                                for m in shown_messages(t))][:most]
             else:
-                threads = self.store.threads_with(label, without=without, most=most)
-            return {"view": view, "rows": self.rows(threads), "fresh": bool(fresh and p is not None)}
-        except Offline as exc:
-            self._set_status("offline", str(exc))
+                threads = self.store.threads_with(label, without=without, most=most, account=keys)
+            return {"view": view, "rows": self.rows(threads), "fresh": bool(fresh and self._connected(keys))}
+        except Offline:
             raise Refused("Mail is offline: showing what's kept.") from None
-        except AuthExpired as exc:
-            self._set_status("expired", str(exc))
+        except AuthExpired:
             raise Refused("Sign in to Google again.") from None
         except ProviderError as exc:
             raise Invalid(str(exc)) from None
@@ -811,9 +1272,9 @@ class Mail:
             if m is not None:
                 tid = m["thread_id"]
                 t = self.store.thread(tid)
-        if (t is None or fresh) and self.provider is not None:
+        if t is None or fresh:
             try:
-                self._refetch(tid, live=t is not None)
+                self._refetch_any(tid, live=t is not None)
             except ProviderError as exc:
                 if t is None:
                     raise NotFound(f"no thread {tid}: {exc}") from None
@@ -821,11 +1282,12 @@ class Mail:
         if t is None:
             raise NotFound(f"no thread {tid}")
         settings = self._settings()
+        mineset = self._mine()
         msgs = []
         own_draft = None
         for m in t.get("messages") or []:
             if "DRAFT" in (m.get("labels") or []):
-                own_draft = self._draft_compose(m)
+                own_draft = self._draft_compose(m, t.get("account") or "")
                 continue
             html, remote = clean(m.get("html") or "") if m.get("html") else ("", False)
             sender = (m.get("from") or {}).get("address", "")
@@ -833,42 +1295,59 @@ class Mail:
                                                     "list_unsubscribe", "message_id")},
                          "text": m.get("text") or "", "html": html, "remote_images": remote,
                          "images_ok": settings["images"] == "always" or self.store.images_ok(sender),
-                         "unread": "UNREAD" in (m.get("labels") or []), "mine": sender.lower() == self._me()})
+                         "unread": "UNREAD" in (m.get("labels") or []), "mine": sender.lower() in mineset})
         ai = self.store.ai(tid) or {}
         drafts = [self._shown(d) for d in self.store.drafts(thread=tid)]
         if own_draft:
             gids = {d.get("gmail_id") for d in self.store.drafts()}
             if own_draft.get("draft_id") in gids:
                 own_draft = None
-        return {"thread": {**self.row(t, ai), "messages": msgs}, "ai": {
+        a = self.accounts.get(t.get("account") or "")
+        return {"thread": {**self.row(t, ai), "messages": msgs,
+                           "reply_from": self._reply_from(a, t) if a else ""}, "ai": {
             "summary": ai.get("summary", "") if settings["ai"].get("summaries") else "",
             "replies": ai.get("replies", []) if settings["ai"].get("replies") else [],
             "marks": ai.get("marks", []) if settings["ai"].get("labels") else []},
             "drafts": drafts, "own_draft": own_draft}
 
-    def _draft_compose(self, m: dict) -> dict:
-        """One of the user's Gmail drafts as the compose box takes it."""
+    def _reply_from(self, a: Account, t: dict) -> str:
+        """The address a reply in `t` goes from: the one of `a`'s it was sent to (Gmail's sendAs), else `a`'s
+        default."""
+        own = [x["address"].lower() for x in a.send_as] or [self._me(a.key)]
+        for m in reversed(shown_messages(t)):
+            for p in (m.get("to") or []) + (m.get("cc") or []):
+                if p.get("address", "").lower() in own:
+                    return p["address"].lower()
+        return self._default_from(a)
+
+    def _default_from(self, a: Account) -> str:
+        d = next((x for x in a.send_as if x.get("default")), None)
+        return (d["address"] if d else self._me(a.key)).lower()
+
+    def _draft_compose(self, m: dict, key: str) -> dict:
+        """One of the user's Gmail drafts (in account `key`) as the compose box takes it."""
         did = ""
-        for d in self._drafts_index():
+        a = self.accounts.get(key)
+        for d in self._drafts_index(a):
             if d.get("message_id") == m["id"]:
                 did = d["id"]
         return {"to": m.get("to") or [], "cc": m.get("cc") or [], "bcc": m.get("bcc") or [],
                 "subject": m.get("subject") or "", "text": m.get("text") or "", "html": m.get("html") or "",
                 "thread": m.get("thread_id") or "", "in_reply_to": m.get("in_reply_to") or "",
-                "references": m.get("references") or "", "draft_id": did, "message": m["id"]}
+                "references": m.get("references") or "", "draft_id": did, "message": m["id"], "account": key,
+                "from": ((m.get("from") or {}).get("address") or "").lower()}
 
-    def _drafts_index(self) -> List[dict]:
-        if self.provider is None:
+    def _drafts_index(self, a: Optional[Account]) -> List[dict]:
+        if a is None or a.provider is None:
             return []
         now = time.time()
-        got = getattr(self, "_drafts_cache", None)
-        if got and now - got[0] < 20:
-            return got[1]
+        if a.drafts_cache and now - a.drafts_cache[0] < 20:
+            return a.drafts_cache[1]
         try:
-            items = self.provider.drafts()
+            items = a.provider.drafts()
         except ProviderError:
             items = []
-        self._drafts_cache = (now, items)
+        a.drafts_cache = (now, items)
         return items
 
     def contact(self, address: str) -> dict:
@@ -903,10 +1382,11 @@ class Mail:
             if att.get("data"):
                 data = mime.b64url_decode(att["data"])
             else:
-                if self.provider is None:
+                a = self.acct_of(m["thread_id"])
+                if a is None or a.provider is None:
                     raise Refused("Mail isn't connected.")
                 try:
-                    data = self.provider.attachment(mid, att["id"])
+                    data = a.provider.attachment(mid, att["id"])
                 except ProviderError as exc:
                     raise Invalid(str(exc)) from None
             with open(path + ".part", "wb") as f:
@@ -938,124 +1418,129 @@ class Mail:
 
     def act(self, action: str, tids: List[str], label: str = "", until=None, by: Optional[Caller] = None,
             quiet: bool = False) -> dict:
-        """One of ACTIONS on threads -> {ok, undo: the action that undoes it, rows}."""
+        """One of ACTIONS on threads, of any accounts (each through its own) -> {ok, undo: the action that undoes it,
+        rows}. A label is named by its name (or, in one account, its id), and made where it is new."""
         if action not in ACTIONS and action != "unmove":
             raise Invalid(f"action: one of {', '.join(ACTIONS)}")
         if not tids:
             raise Invalid("which threads?")
-        p = self.provider
-        if p is None:
-            raise Refused("Mail isn't connected.")
-        add: List[str] = []
-        remove: List[str] = []
+        groups: Dict[str, List[str]] = {}
+        for tid in tids:
+            a = self.acct_of(tid) or (self.accounts.get(self.default_key()) if len(self.accounts) == 1 else None)
+            if a is None or a.provider is None:
+                raise Refused("Mail isn't connected." if a is None or not self.accounts else
+                              f"{self.shown_name(a.key)} is signed out: sign in to it again.")
+            groups.setdefault(a.key, []).append(tid)
         undo = {"action": INVERSE.get(action, ""), "threads": tids}
+        name = ""
         if action in ("label", "unlabel", "move", "unmove"):
-            label = self._label_id(label, make=action in ("label", "move"))
-            undo["label"] = label
-        if action == "done":
-            remove = ["INBOX"]
-        elif action == "inbox":
-            add = ["INBOX"]
-        elif action == "star":
-            add = ["STARRED"]
-        elif action == "unstar":
-            remove = ["STARRED"]
-        elif action == "read":
-            remove = ["UNREAD"]
-        elif action == "unread":
-            add = ["UNREAD"]
-        elif action == "label":
-            add = [label]
-        elif action == "unlabel":
-            remove = [label]
-        elif action == "move":
-            add, remove = [label], ["INBOX"]
-        elif action == "unmove":
-            add, remove = ["INBOX"], [label]
-        elif action == "spam":
-            add, remove = ["SPAM"], ["INBOX"]
-        elif action == "not_spam":
-            add, remove = ["INBOX"], ["SPAM"]
-        elif action == "snooze":
+            if not (label or "").strip():
+                raise Invalid("which label?")
+            name = self._label_name(label, list(groups))
+            undo["label"] = name
+        when = 0.0
+        if action == "snooze":
             when = _num(until)
             if when <= time.time() + 30:
                 raise Invalid("Pick a time in the future to snooze until.")
-            remove = ["INBOX"]
-            for tid in tids:
-                self.store.snooze(tid, when)
             undo["until"] = when
-        elif action == "unsnooze":
-            add = ["INBOX"]
-            for tid in tids:
-                old = self.store.unsnooze(tid)
-                if old:
-                    undo["until"] = old
-        if action in ("trash", "untrash"):
-            was = self._relabel(tids, add=["TRASH"] if action == "trash" else [],
-                                remove=["INBOX"] if action == "trash" else ["TRASH"])
-            if action == "untrash":
-                self._relabel(tids, add=["INBOX"])
-        else:
-            was = self._relabel(tids, add, remove)
-        if action == "done":
-            for tid in tids:
-                if (self.store.reminders().get(tid) or {}).get("state") == "due":
-                    self.store.drop_reminder(tid)
-                self.store.forget_woke(tid)
-        try:
-            if action == "trash":
-                p.trash(tids)
-            elif action == "untrash":
-                p.untrash(tids)
-                p.modify(tids, add=["INBOX"])
-            else:
-                p.modify(tids, add, remove)
-        except ProviderError as exc:
-            for tid, t in was.items():
-                self.store.put_thread(t)
+        done_tids: List[str] = []
+        for key, these in groups.items():
+            a = self.accounts[key]
+            lid = self._label_id(a, name, make=action in ("label", "move")) if name else ""
+            add, remove = {"done": ([], ["INBOX"]), "inbox": (["INBOX"], []), "star": (["STARRED"], []),
+                           "unstar": ([], ["STARRED"]), "read": ([], ["UNREAD"]), "unread": (["UNREAD"], []),
+                           "label": ([lid], []), "unlabel": ([], [lid]), "move": ([lid], ["INBOX"]),
+                           "unmove": (["INBOX"], [lid]), "spam": (["SPAM"], ["INBOX"]),
+                           "not_spam": (["INBOX"], ["SPAM"]), "snooze": ([], ["INBOX"]),
+                           "unsnooze": (["INBOX"], []), "trash": (["TRASH"], ["INBOX"]),
+                           "untrash": (["INBOX"], ["TRASH"])}[action]
             if action == "snooze":
-                for tid in tids:
-                    self.store.unsnooze(tid)
-            self._fail(exc)
-            raise Invalid(f"Gmail didn't take it: {exc}") from None
+                for tid in these:
+                    self.store.snooze(tid, when)
+            elif action == "unsnooze":
+                for tid in these:
+                    old = self.store.unsnooze(tid)
+                    if old:
+                        undo["until"] = old
+            was = self._relabel(these, add, remove)
+            if action == "done":
+                for tid in these:
+                    if (self.store.reminders().get(tid) or {}).get("state") == "due":
+                        self.store.drop_reminder(tid)
+                    self.store.forget_woke(tid)
+            try:
+                if action == "trash":
+                    a.provider.trash(these)
+                elif action == "untrash":
+                    a.provider.untrash(these)
+                    a.provider.modify(these, add=["INBOX"])
+                else:
+                    a.provider.modify(these, add, remove)
+            except ProviderError as exc:
+                for tid, t in was.items():
+                    self.store.put_thread(t)
+                if action == "snooze":
+                    for tid in these:
+                        self.store.unsnooze(tid)
+                self._fail(a, exc)
+                if done_tids:
+                    self.tell_panels({"kind": "threads", "rows": self.rows(self.store.threads(done_tids)),
+                                      "counts": self.counts()})
+                raise Invalid(f"Gmail didn't take it: {exc}") from None
+            done_tids += these
         rows = self.rows(self.store.threads(tids))
         if not quiet:
             self.tell_panels({"kind": "threads", "rows": rows, "counts": self.counts()})
         return {"ok": True, "undo": undo, "rows": rows}
 
-    def _fail(self, exc: ProviderError) -> None:
+    def _fail(self, a: Optional[Account], exc: ProviderError) -> None:
+        if a is None:
+            return
         if isinstance(exc, Offline):
-            self._set_status("offline", str(exc))
+            self._set_status(a, "offline", str(exc))
         elif isinstance(exc, AuthExpired):
-            self._set_status("expired", str(exc))
+            self._set_status(a, "expired", str(exc))
 
-    def _label_id(self, label: str, make: bool = False) -> str:
+    def _label_name(self, label: str, keys: List[str]) -> str:
+        """A label as named in the panel or by an agent -- its name, or its id in one of the accounts -- as its
+        name."""
+        label = label.strip()
+        for key in keys:
+            for lb in self.accounts[key].labels:
+                if lb["id"] == label and lb.get("type") == "user":
+                    return lb["name"]
+        return label
+
+    def _label_id(self, a: Account, label: str, make: bool = False) -> str:
         label = (label or "").strip()
         if not label:
             raise Invalid("which label?")
-        for lb in self.labels:
-            if label in (lb["id"],) or lb["name"].lower() == label.lower():
+        for lb in a.labels:
+            if label == lb["id"] or lb["name"].lower() == label.lower():
                 return lb["id"]
         if not make:
-            raise Invalid(f"no label {label!r}")
-        return self.create_label(label)["id"]
+            raise Invalid(f"no label {label!r} in {self.shown_name(a.key)}")
+        return self.create_label(label, a.key)["id"]
 
-    def create_label(self, name: str) -> dict:
+    def create_label(self, name: str, account=None) -> dict:
         name = name.strip()
         if not name:
             raise Invalid("A label needs a name.")
-        if self.provider is None:
+        a = self.find_account(account) if self.accounts else None
+        if a is None or a.provider is None:
             raise Refused("Mail isn't connected.")
-        for lb in self.labels:
+        for lb in a.labels:
             if lb["name"].lower() == name.lower():
                 return lb
         try:
-            lb = self.provider.create_label(name)
+            lb = a.provider.create_label(name)
         except ProviderError as exc:
             raise Invalid(str(exc)) from None
-        self.labels = self.labels + [lb]
-        self.store.set_setting("labels", self.labels)
-        self.tell_panels({"kind": "labels", "labels": [x for x in self.labels if x.get("type") == "user"]})
+        a.labels = a.labels + [lb]
+        self.store.set_setting(f"labels:{a.key}", a.labels)
+        self.tell_panels({"kind": "labels", "labels": [x for x in self.labels if x.get("type") == "user"],
+                          "setup": self.setup()})
         return lb
 
     # -- what the user has open, told to the attached agents
@@ -1101,8 +1586,10 @@ class Mail:
             return
         self._view_told[instance.id] = key
         r = self.row(t)
-        text = f"The user opened the thread \"{r['subject']}\" ({', '.join(r['who'])}) in the Mail panel  " \
-               f"[thread {t['id']}]"
+        where = f" of {self._me(t.get('account') or '') or self.shown_name(t.get('account') or '')}" \
+            if self.many() else ""
+        text = f"The user opened the thread \"{r['subject']}\" ({', '.join(r['who'])}) in the Mail panel" \
+               f"{where}  [thread {t['id']}]"
         here, now = self.galaxia.at(instance), time.time()
         try:
             chans = here.agents.attached()
@@ -1128,7 +1615,7 @@ class Mail:
 
     # -- new mail
 
-    def _arrived(self, t: dict, m: dict) -> None:
+    def _arrived(self, a: Account, t: dict, m: dict) -> None:
         tid = t["id"]
         self.store.saw(m.get("from") or {}, at=m.get("date"))
         if self.store.snoozes().get(tid):
@@ -1152,13 +1639,20 @@ class Mail:
             self._notify_new(t, m, vip)
         self.tell_panels({"kind": "new", "thread": tid})
 
+    def _to_account(self, t: dict) -> str:
+        """", to <account>" when there are two accounts or more: which one a thread came to."""
+        if not self.many():
+            return ""
+        key = t.get("account") or self.store.account_of(t["id"]) or ""
+        return f" to {self._me(key) or self.shown_name(key)}"
+
     def _tell_new(self, t: dict, m: dict) -> None:
         if not self.store.first_time(f"told:{m['id']}"):
             return
         frm = m.get("from") or {}
         snippet = " ".join((m.get("text") or m.get("snippet") or "").split())[:300]
-        text = f"New mail from {mime.said(frm)}: \"{m.get('subject') or '(no subject)'}\" -- {snippet}  " \
-               f"[thread {t['id']}]"
+        text = f"New mail{self._to_account(t)} from {mime.said(frm)}: \"{m.get('subject') or '(no subject)'}\" -- " \
+               f"{snippet}  [thread {t['id']}]"
         mine = self._agent_channel()
         for here in self.instances():
             try:
@@ -1178,7 +1672,9 @@ class Mail:
         if not self._settings()["notify"] or not self.store.first_time(f"notified:{m['id']}"):
             return
         frm = m.get("from") or {}
-        title = f"{mime.name_of(frm)}" + (" · VIP" if vip else "")
+        key = t.get("account") or self.store.account_of(t["id"]) or ""
+        title = f"{mime.name_of(frm)}" + (" · VIP" if vip else "") + (f" · {self.shown_name(key)}" if self.many()
+                                                                      else "")
         text = f"{m.get('subject') or '(no subject)'} -- {' '.join((m.get('snippet') or '').split())[:160]}"
         self._notice(title, text, f"thread:{t['id']}", {"thread": t["id"]})
 
@@ -1193,7 +1689,7 @@ class Mail:
 
     def tick(self, now: Optional[float] = None) -> None:
         now = now or time.time()
-        if self.provider is None:
+        if not self._connected():
             return
         for tid, until in self.store.snoozes().items():
             if until <= now:
@@ -1207,10 +1703,13 @@ class Mail:
         self._triage_due(now)
 
     def _wake_snooze(self, tid: str) -> None:
+        a = self.acct_of(tid)
+        if a is None or a.provider is None:
+            return
         try:
-            self.provider.modify([tid], add=["INBOX", "UNREAD"])
+            a.provider.modify([tid], add=["INBOX", "UNREAD"])
         except ProviderError as exc:
-            self._fail(exc)
+            self._fail(a, exc)
             return
         self.store.wake(tid)
         self._relabel([tid], add=["INBOX", "UNREAD"])
@@ -1226,17 +1725,20 @@ class Mail:
         if t is None:
             self.store.drop_reminder(tid)
             return
-        me = self._me()
+        mine = self._mine()
         msgs = shown_messages(t)
         after = [m for m in msgs if m.get("date", 0) > r["at"] - 1 and
-                 (m.get("from") or {}).get("address", "").lower() != me]
+                 (m.get("from") or {}).get("address", "").lower() not in mine]
         if after:
             self.store.drop_reminder(tid)
             return
+        a = self.acct_of(tid)
+        if a is None or a.provider is None:
+            return
         try:
-            self.provider.modify([tid], add=["INBOX"])
+            a.provider.modify([tid], add=["INBOX"])
         except ProviderError as exc:
-            self._fail(exc)
+            self._fail(a, exc)
             return
         self.store.set_reminder(tid, "due")
         self._relabel([tid], add=["INBOX"])
@@ -1249,10 +1751,41 @@ class Mail:
 
     # -- sending: held for undo, or until later
 
+    def _sender(self, c: dict) -> Tuple[Account, Dict[str, str]]:
+        """The account a message goes from, and its From: the compose's `account` (else the account its `from` is
+        one of, else its thread's, else the default), and its `from` if that account sends from it (Gmail's sendAs),
+        else the account's default address."""
+        a = self.accounts.get(str(c.get("account") or ""))
+        frm = str(c.get("from") or "").strip().lower()
+        if a is None and frm:
+            try:
+                a = self.find_account(frm)
+            except Invalid:
+                a = None
+        if a is None and c.get("thread"):
+            a = self.acct_of(str(c["thread"]))
+        if a is None:
+            a = self.accounts.get(self.default_key())
+        if a is None:
+            raise Refused("Mail isn't connected.")
+        own = {x["address"].lower(): x for x in a.send_as}
+        if frm and own and frm not in own and frm != self._me(a.key):
+            raise Invalid(f"{self.shown_name(a.key)} doesn't send from {frm}.")
+        address = frm or self._default_from(a)
+        name = (own.get(address) or {}).get("name") or self.meta(a.key).get("name") or ""
+        return a, {"name": name, "address": address}
+
+    def _in_thread(self, a: Account, tid: str) -> str:
+        """`tid`, if it is `a`'s thread (a reply from another account starts a thread of its own there)."""
+        return tid if tid and self.store.account_of(tid) in (a.key, None) else ""
+
     def _compose(self, c: dict) -> dict:
-        """What the panel (or a draft) gives to send, checked: recipients real addresses, something to say."""
+        """What the panel (or a draft) gives to send, checked: recipients real addresses, something to say, an
+        account to send it from."""
         out = {k: c.get(k) for k in ("subject", "text", "html", "thread", "in_reply_to", "references", "draft_id",
-                                     "forward_of")}
+                                     "forward_of", "draft_account")}
+        a, sender = self._sender(c)
+        out["account"], out["from"] = a.key, sender["address"]
         for k in ("to", "cc", "bcc"):
             out[k] = mime.addresses(c.get(k))
             bad = [p["address"] for p in out[k] if not mime.VALID.match(p["address"])]
@@ -1268,9 +1801,9 @@ class Mail:
 
     def send(self, instance: Optional[Instance], compose: dict, at=None, remind_days=None,
              agent_draft: str = "") -> dict:
-        if self.provider is None:
-            raise Refused("Mail isn't connected.")
         c = self._compose(compose)
+        if self.accounts[c["account"]].provider is None:
+            raise Refused(f"{self.shown_name(c['account'])} is signed out: sign in to it again.")
         when = _num(at) if at else 0.0
         now = time.time()
         if at and when < now + 30:
@@ -1324,13 +1857,17 @@ class Mail:
                 return
             self.store.set_held(hid, state="sending")
         c = h["data"]["compose"]
+        a = self.accounts.get(c.get("account") or self.default_key())
         try:
-            raw = mime.build(c, {"name": self.account.get("name") or "", "address": self._me()},
-                             self._attachments_of(c))
-            got = self.provider.send(raw, c.get("thread") or "")
+            if a is None or a.provider is None:
+                raise ProviderError("its account was removed" if a is None else
+                                    f"{self.shown_name(a.key)} is signed out")
+            _, sender = self._sender({**c, "account": a.key})
+            raw = mime.build(c, sender, self._attachments_of(c))
+            got = a.provider.send(raw, self._in_thread(a, c.get("thread") or ""))
         except (ProviderError, OSError, ValueError) as exc:
             if isinstance(exc, ProviderError):
-                self._fail(exc)
+                self._fail(a, exc)
             self.store.set_held(hid, state="failed", error=str(exc))
             self.tell_panels({"kind": "held", "held": self.store.held(hid), "counts": self.counts(),
                               "toast": f"Couldn't send \"{c.get('subject') or '(no subject)'}\": {exc}"})
@@ -1339,17 +1876,20 @@ class Mail:
             return
         self.store.set_held(hid, state="sent", sent_id=got.get("id", ""))
         if c.get("draft_id"):
+            da = self.accounts.get(c.get("draft_account") or a.key) or a
             try:
-                self.provider.delete_draft(c["draft_id"])
+                if da.provider is not None:
+                    da.provider.delete_draft(c["draft_id"])
             except ProviderError:
                 pass
+            da.drafts_cache = None
         for k in ("to", "cc", "bcc"):
             for p in c.get(k) or []:
                 self.store.saw(p, wrote=True)
-        tid = got.get("thread_id") or c.get("thread") or ""
+        tid = got.get("thread_id") or self._in_thread(a, c.get("thread") or "")
         if tid:
             try:
-                self._refetch(tid, live=False)
+                self._refetch(a, tid, live=False)
             except ProviderError:
                 pass
             if h["data"].get("remind_days"):
@@ -1358,7 +1898,8 @@ class Mail:
             if (self.store.reminders().get(tid) or {}).get("state") == "due":
                 self.store.drop_reminder(tid)
         self._record("mail.sent", {"thread": tid, "message": got.get("id", ""), "subject": c.get("subject") or "",
-                                   "draft": h["data"].get("agent_draft") or None}, h["data"].get("gatherer"))
+                                   "draft": h["data"].get("agent_draft") or None, "from": c.get("from") or ""},
+                     h["data"].get("gatherer"))
         did = h["data"].get("agent_draft")
         if did:
             d = self.store.get_draft(did)
@@ -1401,30 +1942,38 @@ class Mail:
 
     # -- the user's own drafts, kept in Gmail's Drafts
 
-    def save_draft(self, compose: dict, draft_id: str = "") -> dict:
-        if self.provider is None:
-            raise Refused("Mail isn't connected.")
+    def save_draft(self, compose: dict, draft_id: str = "", draft_account: str = "") -> dict:
+        """The compose box kept in its account's Drafts (made, or `draft_id`'s replaced; a draft kept in another
+        account -- `draft_account`, the From changed since -- moved)."""
+        a, sender = self._sender(compose)
+        if a.provider is None:
+            raise Refused(f"{self.shown_name(a.key)} is signed out: sign in to it again.")
+        if draft_id and draft_account and draft_account != a.key:
+            self.delete_draft(draft_id, draft_account, quiet=True)
+            draft_id = ""
         c = {k: compose.get(k) for k in ("subject", "text", "html", "thread", "in_reply_to", "references")}
         for k in ("to", "cc", "bcc"):
             c[k] = [p for p in mime.addresses(compose.get(k)) if mime.VALID.match(p["address"])]
         c["html"] = clean(c["html"])[0] if c.get("html") else ""
         try:
-            raw = mime.build(c, {"name": self.account.get("name") or "", "address": self._me()})
-            got = self.provider.save_draft(raw, c.get("thread") or "", draft_id)
+            raw = mime.build(c, sender)
+            got = a.provider.save_draft(raw, self._in_thread(a, c.get("thread") or ""), draft_id)
         except ProviderError as exc:
-            self._fail(exc)
+            self._fail(a, exc)
             raise Invalid(f"Gmail didn't keep the draft: {exc}") from None
-        self._drafts_cache = None
-        return {"draft_id": got["id"], "thread": got.get("thread_id", "")}
+        a.drafts_cache = None
+        return {"draft_id": got["id"], "thread": got.get("thread_id", ""), "account": a.key}
 
-    def delete_draft(self, draft_id: str) -> None:
-        if self.provider is None or not draft_id:
+    def delete_draft(self, draft_id: str, account: str = "", quiet: bool = False) -> None:
+        a = self.accounts.get(account) or self.accounts.get(self.default_key())
+        if a is None or a.provider is None or not draft_id:
             return
         try:
-            self.provider.delete_draft(draft_id)
+            a.provider.delete_draft(draft_id)
         except ProviderError as exc:
-            raise Invalid(str(exc)) from None
-        self._drafts_cache = None
+            if not quiet:
+                raise Invalid(str(exc)) from None
+        a.drafts_cache = None
 
     # -- agents' drafts: waiting for the user's Send, Edit or Discard
 
@@ -1437,11 +1986,12 @@ class Mail:
         if d is None or d["status"] not in ("pending",):
             raise NotFound("no draft waiting with that id")
         action = ask.get("action")
+        da = self.accounts.get(d["data"].get("account") or self.default_key())
         if action == "discard":
-            if d.get("gmail_id"):
+            if d.get("gmail_id") and da is not None and da.provider is not None:
                 try:
-                    self.provider.delete_draft(d["gmail_id"])
-                except (ProviderError, AttributeError):
+                    da.provider.delete_draft(d["gmail_id"])
+                except ProviderError:
                     pass
             d = self.store.set_draft(d["id"], status="discarded", done=time.time())
             self._record("mail.discarded", {"draft": d["id"], "thread": d["thread"] or None},
@@ -1456,12 +2006,28 @@ class Mail:
             self.tell_panels({"kind": "draft", "draft": self._shown(d)})
             return self._shown(d)
         if action == "send":
-            c = {**d["data"], **{k: v for k, v in _object(ask.get("compose") or {}).items()}}
+            edited = _object(ask.get("compose") or {})
+            c = {**d["data"], **{k: v for k, v in edited.items()}}
+            if not edited:                              # (sent as the agent wrote it: with the account's signature)
+                c = self._signed(c)
             if d.get("gmail_id"):
                 c["draft_id"] = d["gmail_id"]
+                c["draft_account"] = d["data"].get("account") or ""
             h = self.send(instance, c, agent_draft=d["id"])
             return {**self._shown(self.store.get_draft(d["id"])), "held": h}
         raise Invalid("action: send, edit or discard")
+
+    def _signed(self, c: dict) -> dict:
+        """A message with its account's signature added (the panel adds it to what the user writes)."""
+        a = self.accounts.get(c.get("account") or "") or self.accounts.get(self.default_key())
+        sig = (self.meta(a.key).get("signature") or "").strip() if a else ""
+        if not sig or sig in str(c.get("text") or ""):
+            return c
+        out = {**c, "text": f"{str(c.get('text') or '').rstrip()}\n\n{sig}"}
+        if c.get("html"):
+            import html as h
+            out["html"] = f"{c['html']}<br><div style=\"color:#555;white-space:pre-wrap\">{h.escape(sig)}</div>"
+        return out
 
     def _tell_drafter(self, d: dict, text: str) -> None:
         if not d.get("by_channel"):
@@ -1610,8 +2176,13 @@ class Mail:
         want = [w for w, on in (("split", s["ai"].get("labels")), ("marks", s["ai"].get("labels")),
                                 ("summary", s["ai"].get("summaries")), ("replies", s["ai"].get("replies"))) if on]
         custom = ", ".join(f"{x['id']} ({x['name']})" for x in s["splits"])
+        if self.many():
+            where = "inboxes (" + ", ".join(f"{self.shown_name(k)}: {self._me(k)}" if self.meta(k).get("label") else
+                                            self._me(k) for k in self.accounts) + "; each thread says its account)"
+        else:
+            where = f"inbox ({self._me() or 'their address'})"
         parts = [f"(Mail · triage: {len(batch)} new thread{'s' if len(batch) != 1 else ''} to sort)", "",
-                 f"Sort these threads from the user's inbox ({self._me() or 'their address'}). For each, decide:"]
+                 f"Sort these threads from the user's {where}. For each, decide:"]
         if "split" in want:
             parts.append("- split: important (people writing to the user that they'd want to see now), other "
                          "(everything else from people), news (newsletters, marketing), notifications (automated: "
@@ -1628,13 +2199,14 @@ class Mail:
             parts.append("- replies: for a thread that needs a reply, 2 or 3 short replies in the user's voice (each "
                          "under 140 characters, ready to send, different in intent: yes / no / later). Otherwise none.")
         parts += ["", "The threads (newest message last; quoted text left out):", ""]
-        me = self._me()
+        mine = self._mine()
         for t in batch:
             msgs = shown_messages(t)
-            parts.append(f"### thread {t['id']}: {msgs[0].get('subject') if msgs else ''}")
+            acct = f" (account {self._me(t.get('account') or '')})" if self.many() else ""
+            parts.append(f"### thread {t['id']}{acct}: {msgs[0].get('subject') if msgs else ''}")
             for m in msgs[-3:]:
                 frm = m.get("from") or {}
-                who = "the user" if frm.get("address", "").lower() == me else mime.said(frm)
+                who = "the user" if frm.get("address", "").lower() in mine else mime.said(frm)
                 body = _unquoted(m.get("text") or "")[:900]
                 parts.append(f"From {who}, {_when(m.get('date'))}:\n{body}")
             parts.append("")
@@ -1670,7 +2242,7 @@ class Mail:
             done.append(tid)
             if settings["ai"].get("labels") and split == "important" and was.get("split") != "important" and msgs:
                 last = msgs[-1]
-                if (last.get("from") or {}).get("address", "").lower() != self._me() and \
+                if (last.get("from") or {}).get("address", "").lower() not in self._mine() and \
                         time.time() - (last.get("date") or 0) < NOTIFY_FRESH:
                     self._notify_new(t, last)
                 if settings["tell_agents"] == "important":
@@ -1682,12 +2254,14 @@ class Mail:
         return f"Sorted {len(done)} thread{'s' if len(done) != 1 else ''}." + \
             (f" Not found: {', '.join(unknown)}." if unknown else "")
 
-    def _voice(self) -> str:
-        """A few of the user's own messages, for the agent to write as they do."""
-        me, out = self._me(), []
-        for t in self.store.threads_with("SENT", most=20):
+    def _voice(self, key: str = "") -> str:
+        """A few of the user's own messages (from account `key`, if it has some), for the agent to write as they
+        do."""
+        mine, out = self._mine(), []
+        threads = self.store.threads_with("SENT", most=20, account=key or None) if key else []
+        for t in threads or self.store.threads_with("SENT", most=20):
             for m in shown_messages(t):
-                if (m.get("from") or {}).get("address", "").lower() == me:
+                if (m.get("from") or {}).get("address", "").lower() in mine:
                     body = _unquoted(m.get("text") or "").strip()
                     if 40 < len(body) < 900:
                         out.append(body)
@@ -1717,8 +2291,14 @@ class Mail:
 
     def _write_message(self, rid: str, compose: dict, instruction: str, change: str) -> str:
         what = instruction or change
+        try:
+            a, sender = self._sender(compose)
+            frm = f", from their address {sender['address']}" if self.many() or len(a.send_as) > 1 else ""
+            key = a.key
+        except GalaxiaError:
+            frm, key = "", ""
         parts = [f"(Mail · write: {what[:80]})", "",
-                 f"Write an email for the user ({self.account.get('name') or self._me()}), in their voice."]
+                 f"Write an email for the user ({self.account.get('name') or self._me()}{frm}), in their voice."]
         tid = str(compose.get("thread") or "")
         t = self.store.thread(tid) if tid else None
         if t is not None:
@@ -1742,7 +2322,7 @@ class Mail:
             parts += ["", f"What the user wants to say: {instruction}"]
             if draft:
                 parts += ["What they've written so far (keep what fits):", draft]
-        voice = self._voice()
+        voice = self._voice(key)
         if voice:
             parts += ["", "How the user writes (a few of their sent messages):", voice]
         parts += ["", f"Call mail_write once with request \"{rid}\" and the email's body as `text` (plain text, with "
@@ -1770,7 +2350,9 @@ class Mail:
         if not question:
             raise Invalid("Ask a question.")
         a = self.store.ask("ask", {"question": question})
-        text = (f"(Mail · ask: {question[:80]})\n\nThe user asks about their mail: {question}\n\n"
+        accts = (" They have " + str(len(self.accounts)) + " accounts (" + ", ".join(self._me(k) for k in self.accounts)
+                 + "); mail_search and mail_read cover them all.") if self.many() else ""
+        text = (f"(Mail · ask: {question[:80]})\n\nThe user asks about their mail: {question}{accts}\n\n"
                 "Find the answer with mail_search (Gmail's search syntax) and mail_read. Then call mail_answer once "
                 f"with request \"{a['id']}\", the answer in a few sentences (plain, concrete: dates, times, amounts, "
                 "who), and `threads`: the ids of the threads it comes from. If the mail doesn't say, answer that. "
@@ -1802,12 +2384,13 @@ class Mail:
         msgs = shown_messages(t)
         last = msgs[-1] if msgs else {}
         subject = (msgs[0].get("subject") if msgs else "") or "(no subject)"
-        text = (f"(Mail · follow-up: {subject[:80]})\n\nThe user wrote in thread {tid} and no one has replied in "
+        acct = f" (their account {self._me(t.get('account') or '')})" if self.many() else ""
+        text = (f"(Mail · follow-up: {subject[:80]})\n\nThe user wrote in thread {tid}{acct} and no one has replied in "
                 f"{_days(r['days'])}. Their last message, to {', '.join(mime.said(p) for p in last.get('to') or [])}:"
                 f"\n{_unquoted(last.get('text') or '')[:1500]}\n\nDraft a short, friendly follow-up in the user's "
                 f"voice with mail_draft (kind \"reply\", thread \"{tid}\"). It waits for the user to send. Don't send "
                 "or change anything else.")
-        voice = self._voice()
+        voice = self._voice(t.get("account") or "")
         if voice:
             text += "\n\nHow the user writes (a few of their sent messages):\n" + voice
         self._tell_agent(text, {"kind": "followup", "fields": {"subject": subject[:80]}}, key=f"followup:{tid}")
@@ -1820,12 +2403,11 @@ class Mail:
         except GalaxiaError as exc:
             return ToolResult.error(str(exc))
         except ProviderError as exc:
-            self._fail(exc)
             return ToolResult.error(f"Gmail: {exc}")
         return got if isinstance(got, ToolResult) else ToolResult.text(str(got))
 
     def _ready(self) -> None:
-        if self.provider is None and not self.store.all_ids():
+        if not self._connected() and not self.store.all_ids():
             raise Invalid("Mail isn't connected yet: ask the user to sign in to Google in the Mail panel.")
 
     def _thread_ref(self, ref: str, instance: Optional[Instance]) -> str:
@@ -1840,13 +2422,12 @@ class Mail:
         m = self.store.message(ref)
         if m is not None:
             return m["thread_id"]
-        if self.provider is not None:
-            try:
-                self._refetch(ref, live=False)
-            except ProviderError:
-                pass
-            if self.store.thread(ref) is not None:
-                return ref
+        try:
+            self._refetch_any(ref)
+        except ProviderError:
+            pass
+        if self.store.thread(ref) is not None:
+            return ref
         raise Invalid(f"No thread {ref!r}: use a thread id from mail_read or mail_search, or \"open\".")
 
     def _view_line(self, instance: Optional[Instance]) -> str:
@@ -1861,15 +2442,30 @@ class Mail:
                        "(thread \"open\" names it)."
         return f"Open in the user's Mail panel: the list {v.get('view') or 'Important'}, no thread."
 
+    def _accounts_line(self) -> str:
+        return "The user's accounts: " + "; ".join(
+            f"{self._me(k)}" + (f" (\"{self.meta(k)['label']}\")" if self.meta(k).get("label") else "") +
+            (", the default" if k == self.default_key() else "") +
+            ({"expired": ", signed out", "offline": ", offline", "error": ", failing"}.get(a.status, ""))
+            for k, a in self.accounts.items()) + ". Name one as `account` to keep to it."
+
     def read_tool(self, instance: Optional[Instance], args: dict):
         self._ready()
         if args.get("attachment"):
             return self.attachment_tool(str(args["attachment"]))
         ref = args.get("thread") or args.get("id")
+        keys = self._scope(args.get("account"))
         if not ref:
-            lines = [self._view_line(instance), f"The user's inbox ({self._me()}), by split, newest first:"]
+            lines = [self._view_line(instance)]
+            if self.many():
+                lines.append(self._accounts_line())
+            if keys is not None:
+                lines.append(f"The inbox of {self._me(keys[0])}, by split, newest first:")
+            else:
+                lines.append(f"The user's {'inboxes, together' if self.many() else 'inbox'} "
+                             f"({', '.join(self._me(k) for k in self.accounts)}), by split, newest first:")
             ais = self.store.ais()
-            inbox = self.store.threads_with("INBOX", without=("SPAM", "TRASH"), most=400)
+            inbox = self.store.threads_with("INBOX", without=("SPAM", "TRASH"), most=400, account=keys)
             for sid, name in [(s["id"], s["name"]) for s in self.splits()]:
                 these = [t for t in inbox if self.split_of(t, ais.get(t["id"])) == sid]
                 if not these:
@@ -1877,11 +2473,14 @@ class Mail:
                 lines.append(f"\n{name} ({len(these)}):")
                 for r in self.rows(these[:8]):
                     lines.append(self._row_line(r))
-            drafts = self.store.drafts()
+            drafts = [d for d in self.store.drafts() if keys is None or
+                      (d["data"].get("account") or self.default_key()) in keys]
             if drafts:
                 lines.append("\nDrafts waiting for the user to send:")
                 lines += [f"- {d['id']}: \"{d['data'].get('subject') or ''}\" to "
-                          f"{', '.join(mime.said(p) for p in d['data'].get('to') or [])}" for d in drafts]
+                          f"{', '.join(mime.said(p) for p in d['data'].get('to') or [])}" +
+                          (f", from {d['data'].get('from')}" if self.many() and d["data"].get("from") else "")
+                          for d in drafts]
             return "\n".join(lines)
         tid = self._thread_ref(str(ref), instance)
         t = self.store.thread(tid)
@@ -1889,6 +2488,8 @@ class Mail:
 
     def _row_line(self, r: dict) -> str:
         bits = [f"- [thread {r['id']}] {_when(r['last'])} · {', '.join(r['who'])} · \"{r['subject']}\""]
+        if self.many():
+            bits.append(f"(account {self._me(r.get('account') or '')})")
         if r["unread"]:
             bits.append("(unread)")
         if r["marks"]:
@@ -1904,6 +2505,10 @@ class Mail:
         if r["marks"]:
             head += "; " + ", ".join(MARK_WORDS.get(x, x) for x in r["marks"])
         head += ")"
+        if self.many():
+            key = t.get("account") or ""
+            a = self.accounts.get(key)
+            head += f"\nAccount: {self._me(key)}" + (f"; a reply goes from {self._reply_from(a, t)}" if a else "")
         if r["summary"]:
             head += f"\nAI summary: {r['summary']}"
         out = [head]
@@ -1954,22 +2559,24 @@ class Mail:
         if not q:
             raise Invalid("mail_search: a `query` (Gmail's search syntax)")
         most = max(1, min(int(args.get("limit") or 20), 50))
-        if self.provider is not None:
-            ids = self._fill(q, most=most)
-            threads = self.store.threads(ids)
+        keys = self._scope(args.get("account"))
+        if self._connected(keys):
+            threads = self._fill_all(keys, q, most=most)
         else:
-            threads = self.store.find_text(q, most)
+            threads = self.store.find_text(q, most, account=keys)
+        where = f" in {self._me(keys[0])}" if keys is not None and self.many() else \
+            " across every account" if self.many() else ""
         if not threads:
-            return f"No mail matches {q!r}."
-        return f"{len(threads)} thread{'s' if len(threads) != 1 else ''} match {q!r}, newest first (read one with " \
-               "mail_read):\n" + "\n".join(self._row_line(r) for r in self.rows(threads))
+            return f"No mail matches {q!r}{where}."
+        return f"{len(threads)} thread{'s' if len(threads) != 1 else ''} match {q!r}{where}, newest first (read one " \
+               "with mail_read):\n" + "\n".join(self._row_line(r) for r in self.rows(threads))
 
     def draft_tool(self, instance: Instance, args: dict, caller: Caller) -> str:
         self._ready()
         text = args.get("text")
         if not isinstance(text, str) or not text.strip():
             raise Invalid("mail_draft: the email's `text`")
-        if self.provider is None:
+        if not self._connected():
             raise Invalid("Mail isn't connected: the user needs to sign in first.")
         name = self._caller_name(instance, caller)
         if args.get("draft"):
@@ -1980,6 +2587,13 @@ class Mail:
             for k in ("to", "cc", "bcc", "subject"):
                 if args.get(k):
                     c[k] = mime.addresses(args[k]) if k != "subject" else str(args[k])
+            if args.get("account") and not c.get("thread"):
+                a, sender = self._sender({"from": str(args["account"])} if "@" in str(args["account"]) else
+                                         {"account": self.find_account(args["account"]).key})
+                if d.get("gmail_id") and c.get("account") != a.key:
+                    self.delete_draft(d["gmail_id"], c.get("account") or "", quiet=True)
+                    self.store.set_draft(d["id"], gmail_id="")
+                c["account"], c["from"] = a.key, sender["address"]
             d = self.store.set_draft(d["id"], data=c)
             self._gmail_draft(d)
         else:
@@ -1996,10 +2610,14 @@ class Mail:
                                       "subject": d["data"].get("subject") or ""},
                      instance.gatherer if instance else "", caller.channel)
         self.tell_panels({"kind": "draft", "draft": self._shown(d), "counts": self.counts()})
+        frm = d["data"].get("from") or ""
+        sends = f" It will go from {frm}" + (f" (the account {self._me(d['data'].get('account'))})"
+                                             if frm != self._me(d["data"].get("account") or "") else "") + "." \
+            if frm else ""
         return (f"Draft {d['id']} (\"{d['data'].get('subject') or ''}\", to "
                 f"{', '.join(mime.said(p) for p in d['data'].get('to') or []) or 'no one yet'}) is waiting in the "
-                "Mail panel and in Gmail's Drafts. Nothing was sent: the user sends it, edits it or discards it, and "
-                "you will be told which.")
+                f"Mail panel and in Gmail's Drafts.{sends} Nothing was sent: the user sends it, edits it or discards "
+                "it, and you will be told which.")
 
     def _caller_name(self, instance: Optional[Instance], caller: Caller) -> str:
         if caller.channel and caller.channel == self._agent_channel():
@@ -2013,16 +2631,27 @@ class Mail:
         return "an agent"
 
     def _draft_compose_for(self, kind: str, args: dict, instance: Optional[Instance], text: str) -> dict:
+        """An agent's draft as the compose box takes it, with the account it goes from: a reply's (or a forward's)
+        thread's, from the address the thread was sent to; a new message's the named account (or address it sends
+        from), else the default."""
         c: Dict[str, object] = {"to": mime.addresses(args.get("to")), "cc": mime.addresses(args.get("cc")),
                                 "bcc": mime.addresses(args.get("bcc")), "subject": str(args.get("subject") or ""),
                                 "text": text.strip(), "html": ""}
         if kind == "new":
+            ref = str(args.get("account") or "").strip()
+            if "@" in ref:
+                a, sender = self._sender({"from": ref})
+            else:
+                a, sender = self._sender({"account": self.find_account(ref).key})
+            c["account"], c["from"] = a.key, sender["address"]
             return c
         tid = self._thread_ref(str(args.get("thread") or ""), instance)
         t = self.store.thread(tid)
+        a = self.accounts.get(t.get("account") or "") or self.accounts.get(self.default_key())
+        c["account"], c["from"] = a.key, self._reply_from(a, t)
         msgs = shown_messages(t)
-        me = self._me()
-        inbound = [m for m in msgs if (m.get("from") or {}).get("address", "").lower() != me]
+        mine = self._mine()
+        inbound = [m for m in msgs if (m.get("from") or {}).get("address", "").lower() not in mine]
         last = (inbound or msgs)[-1]
         c["thread"] = tid
         if kind == "forward":
@@ -2039,7 +2668,7 @@ class Mail:
             else:
                 c["to"] = msgs[-1].get("to") or []
         if kind == "reply_all" and not args.get("cc"):
-            seen = {p["address"] for p in c["to"]} | {me}
+            seen = {p["address"] for p in c["to"]} | mine
             extra = []
             for p in (last.get("to") or []) + (last.get("cc") or []):
                 if p["address"] not in seen:
@@ -2049,15 +2678,22 @@ class Mail:
         return c
 
     def _gmail_draft(self, d: dict) -> None:
-        """An agent's draft kept in Gmail's Drafts too (made, or replaced)."""
+        """An agent's draft kept in its account's Gmail Drafts too (made, or replaced)."""
         c = d["data"]
         try:
+            a, sender = self._sender(c)
+        except GalaxiaError:
+            return
+        if a.provider is None:
+            return
+        try:
             raw = mime.build({**c, "to": [p for p in mime.addresses(c.get("to")) if mime.VALID.match(p["address"])]},
-                             {"name": self.account.get("name") or "", "address": self._me()})
-            got = self.provider.save_draft(raw, c.get("thread") or "", d.get("gmail_id") or "")
+                             sender)
+            got = a.provider.save_draft(raw, self._in_thread(a, c.get("thread") or ""), d.get("gmail_id") or "")
             self.store.set_draft(d["id"], gmail_id=got["id"])
+            a.drafts_cache = None
         except ProviderError as exc:
-            self._fail(exc)
+            self._fail(a, exc)
 
     def label_tool(self, instance: Instance, args: dict, caller: Caller) -> str:
         self._ready()
@@ -2070,8 +2706,11 @@ class Mail:
         if not isinstance(refs, list) or not refs:
             raise Invalid("mail_label: `threads`, thread ids (or \"open\")")
         tids = []
+        keys = self._scope(args.get("account"))
         for r in refs:
             tid = self._thread_ref(str(r), instance)
+            if keys is not None and self.store.account_of(tid) not in keys:
+                raise Invalid(f"mail_label: thread {tid} isn't in {self._me(keys[0])}")
             if tid not in tids:
                 tids.append(tid)
         mapped = {"archive": "done", "unarchive": "inbox"}.get(action, action)
@@ -2114,6 +2753,8 @@ class Mail:
         got = self.store.setting("settings", {}) or {}
         out = {**DEFAULTS, **{k: v for k, v in got.items() if k in DEFAULTS}}
         out["ai"] = {**DEFAULTS["ai"], **(got.get("ai") or {})}
+        if self.accounts:
+            out["signature"] = self.meta(self.default_key()).get("signature") or ""
         return out
 
     def set_settings(self, ask: dict) -> dict:
@@ -2137,8 +2778,10 @@ class Mail:
             if ask["undo_seconds"] not in UNDO_CHOICES:
                 raise Invalid(f"undo_seconds: one of {', '.join(map(str, UNDO_CHOICES))}")
             s["undo_seconds"] = ask["undo_seconds"]
-        if "signature" in ask:
+        if "signature" in ask:                            # (the default account's)
             s["signature"] = str(ask["signature"])[:2000]
+            if self.accounts:
+                self._update_meta(self.default_key(), signature=s["signature"])
         if "images" in ask:
             if ask["images"] not in ("ask", "always"):
                 raise Invalid("images: ask or always")
@@ -2175,8 +2818,7 @@ class Mail:
         if "splits" in ask:
             try:
                 with self._sync_lock:
-                    if self.provider is not None:
-                        self._fill_query_splits()
+                    self._fill_query_splits()
             except ProviderError:
                 pass
         self.tell_panels({"kind": "settings", "settings": s, "splits": self.splits(), "counts": self.counts()})
@@ -2185,33 +2827,47 @@ class Mail:
     # -- the sample mailbox, for trying the app: a message arriving
 
     def sample_deliver(self, ask: dict) -> dict:
-        if self.kind != "sample" or not hasattr(self.provider, "deliver"):
+        """A made-up message arriving in a sample account (`account`: its key, address or name; else the default)."""
+        a = self.find_account(ask.get("account")) if self.accounts else None
+        if self.kind != "sample" or a is None or not hasattr(a.provider, "deliver"):
             raise Refused("Only the sample mailbox takes made-up mail.")
         from galaxia_mail.providers.sample import P
         who = P.get(str(ask.get("from") or "maya"), P["maya"])
-        got = self.provider.deliver(who, str(ask.get("subject") or "Quick question"),
-                                    str(ask.get("text") or "Do you have a minute today?"),
-                                    thread_id=str(ask.get("thread") or ""))
+        got = a.provider.deliver(who, str(ask.get("subject") or "Quick question"),
+                                 str(ask.get("text") or "Do you have a minute today?"),
+                                 thread_id=str(ask.get("thread") or ""))
         self.kick()
         return got
 
-
     def sample_reset(self) -> None:
-        """The sample mailbox made again and everything Mail kept of it forgotten: its browser tests start each from
-        the same mailbox."""
-        if self.kind != "sample" or not hasattr(self.provider, "reset"):
+        """The sample accounts made again -- work and personal, each as first made -- and everything Mail kept of
+        them forgotten: its browser tests start each from the same mailboxes."""
+        if self.kind != "sample":
             raise Refused("Only the sample mailbox is made again.")
+        from galaxia_mail.providers.sample import Sample
         with self._sync_lock:
             with self._lock:
                 for t in self._send_timers.values():
                     t.cancel()
                 self._send_timers.clear()
                 self._queue, self._triaging, self._triage_at = [], {}, 0.0
-            self.provider.reset()
-            for table in ("threads", "ai", "snoozes", "reminders", "outbox", "drafts", "contacts", "searches",
-                          "images_ok", "activity", "asks", "told", "settings"):
-                self.store._do(f"DELETE FROM {table}")
-            self.labels, self.account = [], {}
+                for a in self.accounts.values():
+                    if a.provider is not None:
+                        if hasattr(a.provider, "forget"):
+                            a.provider.forget()
+                        a.provider.close()
+                self.accounts = {}
+                for table in ("threads", "ai", "snoozes", "reminders", "outbox", "drafts", "contacts", "searches",
+                              "images_ok", "activity", "asks", "told", "settings"):
+                    self.store._do(f"DELETE FROM {table}")
+                metas = self._sample_metas()
+                self._save_metas(metas)
+                self.store.set_setting("accounts_made", True)
+                self.store.set_setting("default_account", metas[0]["key"])
+                for meta in metas:
+                    p = Sample(self.folder, box=meta["box"])
+                    p.reset()
+                    self.accounts[meta["key"]] = Account(meta["key"], p)
         self.sync(full=True)
         self.tell_panels({"kind": "reset"})
 
@@ -2225,6 +2881,10 @@ def _labels(t: dict) -> List[str]:
             if lb not in out:
                 out.append(lb)
     return out
+
+
+def _last(t: dict) -> float:
+    return max((m.get("date") or 0 for m in shown_messages(t) or t.get("messages") or []), default=0)
 
 
 def _unquoted(text: str) -> str:
