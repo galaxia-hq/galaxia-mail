@@ -720,11 +720,25 @@ class Mail:
             return None
 
     def _keep(self, kept: dict) -> None:
+        """credentials.json written whole or not at all: to a file of its own, then put in its place, so neither a
+        reader (another thread, the next start) nor a crash mid-write ever finds it empty, which would sign every
+        account out. Readable by the user only."""
         path = os.path.join(self.folder, CREDENTIALS)
-        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-        with os.fdopen(fd, "w") as f:
-            json.dump(kept, f)
-        os.chmod(path, 0o600)
+        tmp = f"{path}.{os.getpid()}.{threading.get_ident()}.tmp"
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        try:
+            with os.fdopen(fd, "w") as f:
+                json.dump(kept, f)
+                f.flush()
+                os.fsync(f.fileno())
+            os.chmod(tmp, 0o600)
+            os.replace(tmp, path)
+        except BaseException:
+            try:
+                os.remove(tmp)
+            except OSError:
+                pass
+            raise
 
     def _open_google(self, a: Account, client: dict, tok: dict) -> None:
         from galaxia_mail.providers import google
