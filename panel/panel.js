@@ -263,10 +263,10 @@ pictures blocked until "Show images"). Links open through Galaxia (galaxia.ui.li
     return el("div", {
       class: `row${r.unread ? " unread" : ""}${cur ? " cur" : ""}${S.picked.has(r.id) ? " picked" : ""}`,
       role: "option", "aria-selected": String(S.picked.has(r.id) || cur), "data-id": r.id, id: `row-${r.id}`,
-      onclick: (e) => rowClick(e, r, i),
+      onclick: (e) => { const k = rowAt(r.id); if (k >= 0) rowClick(e, S.rows[k], k); },
     },
     el("span", { class: "lead" }, r.unread ? el("span", { class: "unread-dot", title: "Unread" }) : "",
-      el("span", { class: "check", role: "checkbox", "aria-checked": String(S.picked.has(r.id)), "aria-label": "Select", onclick: (e) => { e.stopPropagation(); pick(r.id, i, e.shiftKey); } }, S.picked.has(r.id) ? icon("check", 11) : "")),
+      el("span", { class: "check", role: "checkbox", "aria-checked": String(S.picked.has(r.id)), "aria-label": "Select", onclick: (e) => { e.stopPropagation(); const k = rowAt(r.id); if (k >= 0) pick(r.id, k, e.shiftKey); } }, S.picked.has(r.id) ? icon("check", 11) : "")),
     el("span", { class: "who", title: who }, who, r.count > 1 ? el("span", { class: "cnt" }, String(r.count)) : ""),
     el("span", { class: "mid" }, el("span", { class: "subj" }, r.subject), chips.slice(0, 2), snip),
     el("span", { class: "end" }, r.draft || agentDraft ? el("span", { class: `chip ${agentDraft ? "ai-d" : "draft"}` }, agentDraft ? [gx(12), "AI draft"] : "Draft") : "",
@@ -274,6 +274,42 @@ pictures blocked until "Show images"). Links open through Galaxia (galaxia.ui.li
       r.starred ? el("span", { class: "ic", style: "color:var(--s4)", title: "Starred" }, icon("starOn", 13)) : "",
       many() && !scoped() && acct(r.account) ? el("span", { class: "ic acct-ic", title: shown(acct(r.account)) }, acctDot(acct(r.account), 8)) : "",
       el("span", { class: "t" }, W.rowTime(r.last)), quick));
+  }
+  // A row drawn again keeps its node -- its thread's -- and each part of it whose own markup is unchanged. The list is
+  // drawn again whenever the backend tells of a change (the AI's sorting started or done, new mail, a sync); a row
+  // whose markup changed was a new node then, and a click being made on it -- pressed on the old row, let go on the
+  // new -- went nowhere: its quick buttons stay now, and the hover with them. A row's own listeners look it up by its
+  // id when used (rowAt), so a kept node does what a new one would; a button's action is in its label, so a button
+  // kept is one that does the same.
+  function rowAt(id) { return S.rows.findIndex((x) => x.id === id); }
+  function keepRows(box, kids) {
+    const had = new Map();
+    for (const n of box.children) if (n.classList.contains("row") && n.dataset.id) had.set(n.dataset.id, n);
+    return kids.map((n) => {
+      const old = n.nodeType === 1 && n.classList.contains("row") && n.dataset.id ? had.get(n.dataset.id) : null;
+      if (!old) return n;
+      for (const a of [...old.attributes]) if (!n.hasAttribute(a.name)) old.removeAttribute(a.name);
+      for (const a of n.attributes) if (old.getAttribute(a.name) !== a.value) old.setAttribute(a.name, a.value);
+      morph(old, n);
+      return old;
+    });
+  }
+  function sameNode(a, b) {          // (the same tag and attributes, or the same text: its children aside)
+    if (a.nodeType !== b.nodeType || a.nodeName !== b.nodeName) return false;
+    if (a.nodeType !== 1) return a.nodeValue === b.nodeValue;
+    if (a.attributes.length !== b.attributes.length) return false;
+    for (const x of b.attributes) if (a.getAttribute(x.name) !== x.value) return false;
+    return true;
+  }
+  function morph(old, fresh) {       // (old's children made fresh's, each the same kept in its place)
+    const want = [...fresh.childNodes], have = [...old.childNodes];
+    want.forEach((n, k) => {
+      const o = have[k];
+      if (o && sameNode(o, n)) { if (o.nodeType === 1) morph(o, n); }
+      else if (o) old.replaceChild(n, o);
+      else old.append(n);
+    });
+    for (const o of have.slice(want.length)) o.remove();
   }
   function quickBtn(ic, label, fn) {
     return el("button", { type: "button", "aria-label": label, title: label, onclick: (e) => { e.stopPropagation(); fn(e); } }, icon(ic, 15));
@@ -318,7 +354,7 @@ pictures blocked until "Show images"). Links open through Galaxia (galaxia.ui.li
       return;
     }
     const kids = [head, ...extra, ...S.rows.map(rowEl)];
-    window.agKit.patch(box, kids);
+    window.agKit.patch(box, keepRows(box, kids));
     const c = $(`row-${S.rows[S.cur] && S.rows[S.cur].id}`);
     if (c) c.scrollIntoView({ block: "nearest" });
   }

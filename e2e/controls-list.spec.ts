@@ -5,7 +5,7 @@
 // focus from a button rather than switching splits.
 import { expect, modKey, test } from "./galaxia/test";
 import { alone } from "./galaxia/app-panels";
-import { appGet, focusList, opened } from "./mail";
+import { appGet, focusList, opened, tool } from "./mail";
 
 test.afterEach(async ({ page }) => {
   await alone(page, "mail", false);
@@ -109,6 +109,31 @@ test("Controls: a row's quick actions on hover, and Restore, Not spam and Unsnoo
   await row("Coffee next week?").hover();
   await row("Coffee next week?").getByRole("button", { name: "Move to inbox (Shift+E)" }).click();
   await expect(row("Coffee next week?")).toHaveCount(0);
+});
+
+test("Controls: a row drawn again under the pointer (its AI summary come) keeps its hover, and a click being made", async ({ page }) => {
+  // (the list is drawn again whenever the backend tells of a change -- the AI's sorting started or done, new mail; a
+  // row whose markup changed was a new node then: its quick buttons gone from under the pointer, and a click being
+  // made on one lost -- CI's Firefox lost a Snooze so, when the sorting the sample reset asks for came mid-click)
+  const { panel, instance } = await opened(page);
+  const row = panel.locator("#list .row", { hasText: "Hiring plan for Q4" });
+  await row.hover();
+  const snooze = row.getByRole("button", { name: "Snooze (H)" });
+  const at = (await snooze.boundingBox())!;
+  await row.evaluate((n) => { (n as HTMLElement & { kept?: boolean }).kept = true; });
+  await page.mouse.move(at.x + at.width / 2, at.y + at.height / 2);
+  await page.mouse.down();
+  await tool(page, instance, "triage", { threads: [{ id: "t-hiring", summary: "Nina wants the Q4 headcount plan by Friday" }] });
+  await expect(row.locator(".snip.ai")).toHaveText("Nina wants the Q4 headcount plan by Friday");
+  expect(await row.evaluate((n) => !!(n as HTMLElement & { kept?: boolean }).kept)).toBe(true);   // the same node
+  expect(await snooze.isVisible()).toBe(true);                                                     // still hovered
+  await page.mouse.up();
+  await expect(panel.getByLabel("When, in words")).toBeVisible();
+  await page.keyboard.press("Escape");
+  await expect(panel.locator("#pop")).toBeHidden();
+  // its listeners look it up when used: a click on the kept row opens its thread, with the cursor on it
+  await row.click({ position: { x: 300, y: 20 } });
+  await expect(panel.locator(".t-title h1")).toHaveText("Hiring plan for Q4");
 });
 
 test("Controls: selection -- its box, Shift and Ctrl/Cmd clicks, X -- and every button of its bar", async ({ page }) => {
