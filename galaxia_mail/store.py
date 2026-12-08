@@ -1,7 +1,10 @@
 """What Mail keeps, in its data folder (mail.db): a cache of the mailboxes (threads, with their messages, each kept
 with the account it came from -- an account's key, as the backend names it), and the app's own state, which Gmail has no place for: what the AI said of each thread, snoozes, reminders, messages
 held to send (undo send, send later), agents' drafts, contacts seen, recent searches, senders whose pictures are
-shown, what agents did (to undo), questions and writing asked of the AI, and the settings.
+shown, what agents did (to undo), questions and writing asked of the AI, and the settings. And each account's census:
+every thread in its inbox, kept or not -- its id, where Gmail lists it (rank: newest first), whether it's unread, its
+split by Gmail's categories (cat) and the user's own splits it is in (own) -- from Gmail's lists of ids alone, so the
+split tabs count the whole inbox.
 
 Every method is safe from any thread (one connection, one lock)."""
 
@@ -44,6 +47,9 @@ CREATE TABLE IF NOT EXISTS asks (id TEXT PRIMARY KEY, kind TEXT NOT NULL, data T
     DEFAULT 'waiting', answer TEXT NOT NULL DEFAULT '{}', made REAL NOT NULL, done REAL);
 CREATE TABLE IF NOT EXISTS told (key TEXT PRIMARY KEY, at REAL NOT NULL);
 CREATE TABLE IF NOT EXISTS settings (k TEXT PRIMARY KEY, v TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS census (account TEXT NOT NULL, id TEXT NOT NULL, rank INTEGER NOT NULL,
+    unread INTEGER NOT NULL DEFAULT 0, cat TEXT NOT NULL DEFAULT 'other', own TEXT NOT NULL DEFAULT '',
+    PRIMARY KEY (account, id));
 """
 
 
@@ -155,7 +161,43 @@ class Store:
                 for table, col in (("threads", "id"), ("ai", "thread"), ("snoozes", "thread"),
                                    ("reminders", "thread")):
                     self.db.execute(f"DELETE FROM {table} WHERE {col} = ?", (tid,))
+            self.db.execute("DELETE FROM census WHERE account = ?", (account,))
         return ids
+
+    def kept_ids(self) -> set:
+        """Every kept thread's id."""
+        return {r["id"] for r in self._all("SELECT id FROM threads")}
+
+    # -- each account's census of its inbox
+
+    def put_census(self, account: str, rows: Iterable[tuple]) -> None:
+        """An account's census made again: rows of (id, rank, unread, cat, own)."""
+        with self.lock:
+            self.db.execute("BEGIN")
+            try:
+                self.db.execute("DELETE FROM census WHERE account = ?", (account,))
+                self.db.executemany("INSERT OR REPLACE INTO census (account, id, rank, unread, cat, own) VALUES "
+                                    "(?, ?, ?, ?, ?, ?)", [(account, *r) for r in rows])
+                self.db.execute("COMMIT")
+            except Exception:
+                self.db.execute("ROLLBACK")
+                raise
+
+    def census(self, account=None) -> List[dict]:
+        """The census's rows ({account, id, rank, unread, cat, own}) of `account` (a key, or a list) -- else every
+        account's; each account's in Gmail's order."""
+        sql, args = _in_account("SELECT account, id, rank, unread, cat, own FROM census WHERE 1=1", [], account)
+        return [dict(r) for r in self._all(sql + " ORDER BY account, rank", args)]
+
+    def has_census(self, account: str) -> bool:
+        return self._one("SELECT 1 FROM census WHERE account = ? LIMIT 1", (account,)) is not None
+
+    def drop_census(self, account: str, tid: Optional[str] = None) -> None:
+        """A thread out of an account's census (gone from Gmail), or the whole census."""
+        if tid is None:
+            self._do("DELETE FROM census WHERE account = ?", (account,))
+        else:
+            self._do("DELETE FROM census WHERE account = ? AND id = ?", (account, tid))
 
     def history_of(self, tid: str) -> Optional[str]:
         r = self._one("SELECT history FROM threads WHERE id = ?", (tid,))

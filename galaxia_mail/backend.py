@@ -71,6 +71,21 @@ TRIAGE_MOST = 25
 TRIAGE_STALE = 900.0
 SEND_RETRY, SEND_TRIES = 60.0, 30
 FIRST_FILL = 100
+# The numbers Mail shows are the mailbox's, not the cache's: Gmail's own per label (labels.get: threads, unread) for
+# the inbox, the folders and each label of the user's, asked again for the labels a sync saw change (all of them every
+# COUNTS_EVERY); and for the splits, a census of the whole inbox -- every thread's id from Gmail's lists of ids alone
+# (threads.list, CENSUS_PAGE ids a call: the inbox, its unread, its categories, the user's own splits), never a
+# message -- made when the inbox's tally stops adding up to Gmail's numbers (first, then at most every CENSUS_EVERY).
+# A list scrolled past what's kept fetches the census's next threads, PAST_MOST at most per ask.
+COUNTED = (("inbox", "INBOX"), ("starred", "STARRED"), ("sent", "SENT"), ("drafts", "DRAFT"), ("spam", "SPAM"),
+           ("trash", "TRASH"))
+COUNTS_EVERY = 1800.0
+CENSUS_EVERY = 600.0
+CENSUS_PAGE = 500
+CENSUS_PAGES = 200            # (100,000 threads a list at most)
+PAST_MOST = 100
+PAST_WORKERS = 6
+EVERY_KEPT = 1_000_000
 NOTIFY_FRESH = 1800.0          # seconds: mail older than this when the AI marks it important isn't notified
 TEXT_FOR_AGENT = 6000
 AGENT_TEXT = 60000
@@ -175,7 +190,8 @@ def setup(galaxia, provider=None) -> "Mail":
     @galaxia.requests.get("list")
     def list_route(here, q):
         return app.list_view(str(q.get("view") or "split:important"), fresh=bool(q.get("fresh")),
-                             most=_int(q.get("most"), 100), account=str(q.get("account") or "") or None)
+                             most=max(1, min(_int(q.get("most"), 100), 20000)),
+                             account=str(q.get("account") or "") or None, past=bool(q.get("past")))
 
     @galaxia.requests.get("thread")
     def thread_route(here, q):
@@ -329,6 +345,9 @@ class Account:
         self.labels: List[dict] = []
         self.send_as: List[dict] = []
         self.drafts_cache: Optional[Tuple[float, List[dict]]] = None
+        self.label_counts: Dict[str, Dict[str, int]] = {}     # Gmail's numbers: {label id: {total, unread, messages}}
+        self.counts_at = 0.0                                   # when every label's were last asked
+        self.dirty: set = set()                                # labels Mail changed since the last sync
 
 
 class Mail:
@@ -367,6 +386,7 @@ class Mail:
         self.triage_every = TRIAGE_EVERY
         self.triage_first = TRIAGE_FIRST
         self.sync_every = SYNC_EVERY
+        self._recounted = False                           # (a sync's: Gmail's numbers changed)
 
     # -- running
 
@@ -402,6 +422,8 @@ class Mail:
         for a in self.accounts.values():
             a.labels = self.store.setting(f"labels:{a.key}", []) or []
             a.send_as = self.store.setting(f"send_as:{a.key}", []) or []
+            kept_counts = self.store.setting(f"label_counts:{a.key}", {}) or {}
+            a.label_counts, a.counts_at = dict(kept_counts.get("labels") or {}), float(kept_counts.get("at") or 0)
         for target, name in ((self._sync_loop, "mail-sync"), (self._tick_loop, "mail-tick")):
             t = threading.Thread(target=target, name=name, daemon=True)
             t.start()
@@ -827,7 +849,7 @@ class Mail:
                 for d in self.store.drafts():
                     if (d["data"].get("account") or "") == a.key:
                         self.store.set_draft(d["id"], status="discarded", done=time.time())
-                for k in ("cursor", "labels", "labels_at", "send_as"):
+                for k in ("cursor", "labels", "labels_at", "send_as", "label_counts", "census"):
                     self.store._do("DELETE FROM settings WHERE k = ?", (f"{k}:{a.key}",))
         self.tell_panels({"kind": "status", "setup": self.setup(), "counts": self.counts(), "removed": a.key})
         return self.setup()
@@ -888,6 +910,7 @@ class Mail:
         """Every account read again (what changed since its cursor; all of it the first time). `due_only` (the
         loop's): an account offline, signed out or failing only once RETRY_EVERY has passed."""
         changed: List[str] = []
+        self._recounted = False
         with self._sync_lock:
             for a in list(self.accounts.values()):
                 if a.key not in self.accounts:
@@ -901,6 +924,8 @@ class Mail:
         if changed:
             self.tell_panels({"kind": "threads", "rows": [self.row(t) for t in self.store.threads(changed)],
                               "counts": self.counts()})
+        elif self._recounted:                              # (Gmail's numbers moved: mail changed past the cache)
+            self.tell_panels({"kind": "synced", "at": self.last_sync, "counts": self.counts()})
         else:
             self.tell_panels({"kind": "synced", "at": self.last_sync})
 
@@ -929,12 +954,18 @@ class Mail:
                 self.store.set_setting(f"send_as:{a.key}", a.send_as)
             cursor = self.store.setting(f"cursor:{a.key}", "")
             first = not cursor or full
+            touched: set = set()                       # (the labels whose numbers changed: asked again below)
             if not first:
                 try:
                     tids, cursor = p.changes(cursor)
+                    touched |= set(getattr(p, "touched", None) or ())
                     for tid in tids:
+                        before = _all_labels(self.store.thread(tid))
                         if self._refetch(a, tid, live=True):
                             changed.append(tid)
+                        touched |= before | _all_labels(self.store.thread(tid))
+                    if tids:
+                        touched.add("INBOX")             # (a thread not kept may have left it)
                 except HistoryGone:
                     first = True
             if first:
@@ -943,6 +974,10 @@ class Mail:
                     changed += self._fill(a, labels=[label], most=most)
                 self._seed_contacts()
                 self._queue_untriaged()
+            with self._lock:
+                touched |= a.dirty
+                a.dirty = set()
+            self._recount(a, touched, full=first)
             self.store.set_setting(f"cursor:{a.key}", cursor)
             a.last_sync = time.time()
             self._set_status(a, "connected")
@@ -987,6 +1022,7 @@ class Mail:
         try:
             t = a.provider.thread(tid)
         except NotFoundError:
+            self.store.drop_census(a.key, tid)
             if old is not None and old.get("account") == a.key:
                 self.store.drop_thread(tid)
                 return True
@@ -1042,7 +1078,186 @@ class Mail:
                     except ProviderError:
                         got |= {t for t in self._query_splits.get(s["id"], set()) if self.store.account_of(t) == a.key}
                 out[s["id"]] = got
+        if out:                                    # (and those the census found past the newest 100)
+            for r in self.store.census():
+                for sid in r["own"].split():
+                    if sid in out:
+                        out[sid].add(r["id"])
         self._query_splits = out
+
+    # -- the mailbox's true numbers (COUNTED's comment): Gmail's per label, and the census of each inbox
+
+    def _counted(self, a: Account) -> List[str]:
+        return [lid for _, lid in COUNTED] + [lb["id"] for lb in a.labels if lb.get("type") == "user"]
+
+    def _recount(self, a: Account, touched: set, full: bool = False) -> None:
+        """Gmail's numbers asked again for the labels in `touched` -- every counted label's the first time and every
+        COUNTS_EVERY -- then the census made again if it is due."""
+        now = time.time()
+        counted = self._counted(a)
+        if full or not a.label_counts or now - a.counts_at > COUNTS_EVERY:
+            ask, a.counts_at = counted, now
+        else:
+            ask = [x for x in counted if x in touched]
+        if ask:
+            try:
+                got = a.provider.label_counts(ask)
+            except NotImplementedError:              # (a provider without them: what is kept is counted)
+                return
+            with self._lock:
+                for lid in ask:
+                    if lid in got:
+                        a.label_counts[lid] = got[lid]
+                    else:
+                        a.label_counts.pop(lid, None)
+                for lid in [x for x in a.label_counts if x not in counted]:
+                    a.label_counts.pop(lid)          # (a label deleted)
+            self.store.set_setting(f"label_counts:{a.key}", {"at": a.counts_at, "labels": a.label_counts})
+            self._recounted = True
+        sig = json.dumps(self._settings()["splits"], sort_keys=True)
+        if ask or full or (self.store.setting(f"census:{a.key}") or {}).get("sig", sig) != sig:
+            self._census_if_due(a, full)             # (nothing changed: nothing to tally)
+
+    def _own_query(self, s: dict) -> str:
+        """One of the user's splits as a Gmail search of the inbox ("" for none)."""
+        v = str(s.get("value") or "").strip()
+        if not v:
+            return ""
+        return {"sender": f"from:{v} in:inbox", "domain": f"from:{v.lstrip('@')} in:inbox",
+                "query": f"({v}) in:inbox"}.get(s.get("kind"), "")
+
+    def _census_if_due(self, a: Account, full: bool = False) -> None:
+        """The census made again when the inbox's tally (what's kept, and the census's) doesn't add up to Gmail's
+        INBOX numbers by the same as after the last census -- the first time at once, then at most every
+        CENSUS_EVERY (`full`: a mailbox read again from the start, at once) -- or when the user's splits changed."""
+        inbox = a.label_counts.get("INBOX")
+        if inbox is None:
+            return
+        total, unread = self._tally(a.key)
+        gap = [inbox["total"] - total, inbox["unread"] - unread]
+        meta = self.store.setting(f"census:{a.key}") or {}
+        sig = json.dumps(self._settings()["splits"], sort_keys=True)
+        if meta:
+            due = gap != meta.get("gap") and (full or time.time() - float(meta.get("at") or 0) > CENSUS_EVERY)
+            due = due or (meta.get("sig") != sig and self.store.has_census(a.key))
+        else:
+            due = gap != [0, 0]
+        if not due:
+            if meta and meta.get("sig") != sig:          # (the user's splits changed, with nothing past the cache)
+                self.store.set_setting(f"census:{a.key}", {**meta, "sig": sig})
+            return
+        self._census(a)
+        total, unread = self._tally(a.key)
+        self.store.set_setting(f"census:{a.key}", {"at": time.time(), "sig": sig,
+                                                   "gap": [inbox["total"] - total, inbox["unread"] - unread]})
+        self._recounted = True
+
+    def _census(self, a: Account) -> None:
+        """Every thread in an account's inbox, from Gmail's lists of ids (never a message): where it's listed, unread
+        or not, its split by Gmail's categories, and the user's own splits it is in."""
+        p = a.provider
+
+        def ids(query: str = "", labels: Iterable[str] = ()) -> List[str]:
+            out, page = [], ""
+            for _ in range(CENSUS_PAGES):
+                got, page = p.list_threads(query, list(labels), CENSUS_PAGE, page)
+                out += [tid for tid, _ in got]
+                if not page:
+                    break
+            return out
+        inbox = ids(labels=["INBOX"])
+        unread = set(ids(labels=["INBOX", "UNREAD"]))
+        news = set(ids(labels=["INBOX", "CATEGORY_PROMOTIONS"]))
+        notes: set = set()
+        for c in ("CATEGORY_UPDATES", "CATEGORY_SOCIAL", "CATEGORY_FORUMS"):
+            notes |= set(ids(labels=["INBOX", c]))
+        important = set(ids(labels=["INBOX", "IMPORTANT"]))
+        own = {}
+        for s in self._settings()["splits"]:
+            q = self._own_query(s)
+            if q:
+                own[s["id"]] = set(ids(query=q))
+        rows = []
+        for rank, tid in enumerate(inbox):
+            cat = ("news" if tid in news else "notifications" if tid in notes else
+                   "important" if tid in important else "other")       # (as split_of reads Gmail's labels)
+            rows.append((tid, rank, int(tid in unread), cat, " ".join(k for k, v in own.items() if tid in v)))
+        self.store.put_census(a.key, rows)
+
+    def _census_split(self, r: dict, ai: Optional[dict] = None) -> str:
+        """A thread not kept, as split_of would split it: the user's own split it is in, else the AI's, else its
+        category's."""
+        settings = self._settings()
+        own = r["own"].split()
+        for s in settings["splits"]:
+            if s["id"] in own:
+                return s["id"]
+        if settings["ai"].get("labels") and ai and ai.get("split") in SPLIT_IDS:
+            return ai["split"]
+        return r["cat"]
+
+    def _inbox(self, keys: Optional[List[str]] = None) -> List[Tuple[str, str, str, bool]]:
+        """Every thread in the inbox of the accounts in `keys` (None: all): those kept (as they are now), then the
+        census's not kept -> [(account, id, split, unread)]."""
+        ais = self.store.ais()
+        out = [(t.get("account") or "", t["id"], self.split_of(t, ais.get(t["id"])), "UNREAD" in _labels(t))
+               for t in self.store.threads_with("INBOX", without=("SPAM", "TRASH"), most=EVERY_KEPT, account=keys)]
+        census = self.store.census(keys)
+        if census:
+            kept = self.store.kept_ids()
+            out += [(r["account"], r["id"], self._census_split(r, ais.get(r["id"])), bool(r["unread"]))
+                    for r in census if r["id"] not in kept]
+        return out
+
+    def _tally(self, key: str) -> Tuple[int, int]:
+        got = self._inbox([key])
+        return len(got), sum(1 for x in got if x[3])
+
+    def _fetch_past(self, rows: List[dict]) -> int:
+        """Census threads not kept, fetched into the cache (a list scrolled past what's kept), PAST_WORKERS at a
+        time -> how many came."""
+        from concurrent.futures import ThreadPoolExecutor
+        came = 0
+        by: Dict[str, List[str]] = {}
+        for r in rows:
+            by.setdefault(r["account"], []).append(r["id"])
+        for key, tids in by.items():
+            a = self.accounts.get(key)
+            if a is None or a.provider is None:
+                continue
+
+            def one(tid, p=a.provider):
+                try:
+                    return tid, p.thread(tid)
+                except NotFoundError:
+                    return tid, None
+            try:
+                with ThreadPoolExecutor(PAST_WORKERS) as pool:
+                    for tid, t in pool.map(one, tids):
+                        if t is None:
+                            self.store.drop_census(key, tid)
+                        elif self.store.account_of(tid) is None:      # (a sync may have kept it meanwhile)
+                            self.store.put_thread(t, key)
+                            came += 1
+            except ProviderError as exc:
+                self._fail(a, exc)
+        return came
+
+    def _moved(self, a: Account, was: Dict[str, dict]) -> None:
+        """Gmail's numbers moved at once by what Mail just did to threads (`was`: each as it was before), each
+        counted label they left or joined, read or unread -- asked of Gmail again at the next sync."""
+        with self._lock:
+            for tid, old in was.items():
+                new = self.store.thread(tid)
+                if new is None:
+                    continue
+                lo, ln = set(_labels(old)), set(_labels(new))
+                a.dirty |= lo | ln
+                uo, un = "UNREAD" in lo, "UNREAD" in ln
+                for lid, c in a.label_counts.items():
+                    i, j = lid in lo, lid in ln
+                    c["total"] = max(0, c["total"] + int(j) - int(i))
+                    c["unread"] = max(0, c["unread"] + int(j and un) - int(i and uo))
 
     # -- a thread as the list shows it
 
@@ -1127,14 +1342,17 @@ class Mail:
         return [self.row(t, ais.get(t["id"], {}), snoozes, reminders) for t in threads]
 
     def counts(self) -> dict:
-        """The splits' counts (total, unread) and the folders', for every account together and for each
-        ("accounts": {key: the same, and its inbox's unread})."""
-        ais = self.store.ais()
+        """The mailbox's numbers, for every account together and for each ("accounts": {key: the same, and its
+        inbox's unread}): each split's {total, unread} over the whole inbox (what's kept and the census); each folder's
+        ("folders": inbox, starred, sent, drafts, spam, trash) and each label's of the user's ("labels": by id; by
+        "<account>/<id>" for every account's) as Gmail counts them -- the inbox's, without Gmail's numbers, as Mail
+        tallies it; Drafts (as Gmail counts them, with agents' drafts not in Gmail yet), and Mail's own: scheduled,
+        snoozed, reminders."""
         ids = self._split_ids()
 
         def blank():
-            return {"splits": {s: {"total": 0, "unread": 0} for s in ids}, "drafts": 0, "scheduled": 0,
-                    "snoozed": 0, "reminders": 0, "agent_drafts": 0, "unread": 0}
+            return {"splits": {s: {"total": 0, "unread": 0} for s in ids}, "folders": {}, "labels": {},
+                    "drafts": 0, "scheduled": 0, "snoozed": 0, "reminders": 0, "agent_drafts": 0, "unread": 0}
         every, each = blank(), {k: blank() for k in self.accounts}
         owner = self.store.accounts_of()
 
@@ -1142,18 +1360,38 @@ class Mail:
             every[field] += n
             if key in each:
                 each[key][field] += n
-        for t in self.store.threads_with("INBOX", without=("SPAM", "TRASH"), most=4000):
-            s = self.split_of(t, ais.get(t["id"]))
-            unread = int("UNREAD" in _labels(t))
-            for c in (every, each.get(t.get("account"))):
+        for key, _, s, unread in self._inbox():
+            for c in (every, each.get(key)):
                 if c is None:
                     continue
                 x = c["splits"].setdefault(s, {"total": 0, "unread": 0})
                 x["total"] += 1
-                x["unread"] += unread
-                c["unread"] += unread
+                x["unread"] += int(unread)
+                c["unread"] += int(unread)
+        kept_drafts: Dict[str, int] = {}
         for t in self.store.threads_with("DRAFT", most=500):
-            add(t.get("account"), "drafts")
+            kept_drafts[t.get("account") or ""] = kept_drafts.get(t.get("account") or "", 0) + 1
+        for key, c in each.items():
+            lc = self.accounts[key].label_counts
+            tally = {"total": sum(x["total"] for x in c["splits"].values()), "unread": c["unread"]}
+            for name, lid in COUNTED:
+                if lid in lc:
+                    c["folders"][name] = {"total": lc[lid]["total"], "unread": lc[lid]["unread"]}
+            c["folders"].setdefault("inbox", tally)
+            c["unread"] = c["folders"]["inbox"]["unread"]
+            for name, v in c["folders"].items():
+                e = every["folders"].setdefault(name, {"total": 0, "unread": 0})
+                e["total"] += v["total"]
+                e["unread"] += v["unread"]
+            for lb in self.accounts[key].labels:
+                if lb.get("type") == "user" and lb["id"] in lc:
+                    v = {"total": lc[lb["id"]]["total"], "unread": lc[lb["id"]]["unread"]}
+                    c["labels"][lb["id"]] = v
+                    every["labels"][f"{key}/{lb['id']}"] = v
+            add(key, "drafts", lc["DRAFT"]["messages"] if "DRAFT" in lc else kept_drafts.pop(key, 0))
+            kept_drafts.pop(key, None)
+        for key, n in kept_drafts.items():
+            add(key, "drafts", n)
         for d in self.store.drafts():
             key = d["data"].get("account") or self.default_key()
             add(key, "agent_drafts")
@@ -1187,10 +1425,11 @@ class Mail:
                 "activity": self.store.activity(10), "held": self.store.holding("undo"),
                 "searches": self.store.searches(), "triaging": list(self._triaging)}
 
-    def list_view(self, view: str, fresh: bool = False, most: int = 100, account=None) -> dict:
+    def list_view(self, view: str, fresh: bool = False, most: int = 100, account=None, past: bool = False) -> dict:
         """A list's rows: `split:<id>` (the inbox's split), a folder (FOLDERS), `label:<account>/<id>` (or
         `label:<id>`, the default account's) or `search:<query>` -- of one account (`account`) or of all of them.
-        Drawn from the cache; `fresh`: the providers asked first."""
+        Drawn from the cache; `fresh`: the providers asked first. The inbox and its splits also say how many of their
+        threads aren't kept (`behind`: the census's); `past`: those next in line fetched first, up to `most` rows."""
         kind, _, arg = view.partition(":")
         keys = self._scope(account)
         rows: List[dict] = []
@@ -1198,15 +1437,25 @@ class Mail:
         def mine(t):
             return keys is None or t.get("account") in keys
         try:
-            if kind == "split":
+            if kind in ("split", "inbox"):
+                # what's kept, newest first; with `past`, short of `most`: the census's next threads fetched first
                 ais = self.store.ais()
-                threads = [t for t in self.store.threads_with("INBOX", without=("SPAM", "TRASH"), most=4000,
-                                                              account=keys)
-                           if self.split_of(t, ais.get(t["id"])) == arg]
-                return {"view": view, "rows": self.rows(threads[:most])}
-            if kind == "inbox":
-                return {"view": view, "rows": self.rows(self.store.threads_with("INBOX", without=("SPAM", "TRASH"),
-                                                                                 most=most, account=keys))}
+
+                def kept_rows() -> List[dict]:
+                    ts = self.store.threads_with("INBOX", without=("SPAM", "TRASH"), most=EVERY_KEPT, account=keys)
+                    return ts if kind == "inbox" else [t for t in ts if self.split_of(t, ais.get(t["id"])) == arg]
+                threads = kept_rows()
+                kept = self.store.kept_ids()
+                behind = [r for r in self.store.census(keys) if r["id"] not in kept and
+                          (kind == "inbox" or self._census_split(r, ais.get(r["id"])) == arg)]
+                if past and behind and len(threads) < most:
+                    behind.sort(key=lambda r: r["rank"])
+                    want = behind[:min(most - len(threads), PAST_MOST)]
+                    if self._fetch_past(want):
+                        threads = kept_rows()
+                    gone = {r["id"] for r in want}
+                    behind = [r for r in behind if r["id"] not in gone]
+                return {"view": view, "rows": self.rows(threads[:most]), "behind": len(behind)}
             if kind == "scheduled":
                 return {"view": view, "held": [h for h in self.store.holding("later") if keys is None or
                                                ((h["data"].get("compose") or {}).get("account") or
@@ -1489,6 +1738,7 @@ class Mail:
                     self.tell_panels({"kind": "threads", "rows": self.rows(self.store.threads(done_tids)),
                                       "counts": self.counts()})
                 raise Invalid(f"Gmail didn't take it: {exc}") from None
+            self._moved(a, was)
             done_tids += these
         rows = self.rows(self.store.threads(tids))
         if not quiet:
@@ -2830,6 +3080,7 @@ class Mail:
                     self._fill_query_splits()
             except ProviderError:
                 pass
+            self.kick()                                  # (the census's own splits made again, when it has any)
         self.tell_panels({"kind": "settings", "settings": s, "splits": self.splits(), "counts": self.counts()})
         return s
 
@@ -2867,7 +3118,7 @@ class Mail:
                         a.provider.close()
                 self.accounts = {}
                 for table in ("threads", "ai", "snoozes", "reminders", "outbox", "drafts", "contacts", "searches",
-                              "images_ok", "activity", "asks", "told", "settings"):
+                              "images_ok", "activity", "asks", "told", "settings", "census"):
                     self.store._do(f"DELETE FROM {table}")
                 metas = self._sample_metas()
                 self._save_metas(metas)
@@ -2890,6 +3141,11 @@ def _labels(t: dict) -> List[str]:
             if lb not in out:
                 out.append(lb)
     return out
+
+
+def _all_labels(t: Optional[dict]) -> set:
+    """Every label on a thread's messages, its drafts' too (a thread not kept: none)."""
+    return set().union(*[set(m.get("labels") or []) for m in (t or {}).get("messages") or []]) if t else set()
 
 
 def _last(t: dict) -> float:

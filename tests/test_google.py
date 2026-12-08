@@ -46,6 +46,7 @@ class GoogleBase(unittest.TestCase):
                        labels=("INBOX", "UNREAD", "IMPORTANT"))
         self.g.deliver("The Weekly Byte <hello@weeklybyte.example>", "This week", "News.",
                        labels=("INBOX", "CATEGORY_PROMOTIONS"))
+        self.more_mail()
         if self.signed_in:
             with open(os.path.join(self.data, be.CREDENTIALS), "w") as f:
                 json.dump(self.g.kept(), f)
@@ -58,6 +59,9 @@ class GoogleBase(unittest.TestCase):
         self.addCleanup(self.app.stop)
         self.inst = self.fake.open()
         self.fake.platform.panels[self.inst.id] = 1
+
+    def more_mail(self):
+        """The mailbox filled further before Mail starts (a test's own)."""
 
     def ask(self, method, path, body=None, query=None):
         status, got = self.fake.json(self.inst, method, path, body, query)

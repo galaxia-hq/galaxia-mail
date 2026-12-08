@@ -61,12 +61,20 @@ class Provider:
     def thread(self, tid: str) -> dict:
         raise NotImplementedError
 
+    def label_counts(self, ids: Iterable[str]) -> Dict[str, Dict[str, int]]:
+        """The mailbox's own numbers for each label in `ids` (Gmail's labels.get, one call each): {id: {total:
+        threads, unread: threads with unread mail, messages}}. A label not there is left out. Not given by a
+        provider (NotImplementedError): Mail counts what it keeps."""
+        raise NotImplementedError
+
     def cursor(self) -> str:
         """Where the mailbox is now: what `changes` takes next."""
         raise NotImplementedError
 
     def changes(self, cursor: str) -> Tuple[List[str], str]:
-        """(the threads changed since `cursor`, the new cursor). HistoryGone: too old."""
+        """(the threads changed since `cursor`, the new cursor). HistoryGone: too old. A provider whose history
+        names the labels each change touched leaves them in `self.touched` (a set), for the numbers of those
+        labels to be asked again."""
         raise NotImplementedError
 
     def modify(self, tids: Iterable[str], add: Iterable[str] = (), remove: Iterable[str] = ()) -> None:

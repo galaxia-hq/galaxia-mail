@@ -274,11 +274,23 @@ class Gmail(Provider):
         return {"id": got.get("id", tid), "history": str(got.get("historyId") or ""),
                 "messages": [parse_gmail(m) for m in got.get("messages") or []]}
 
+    def label_counts(self, ids: Iterable[str]) -> Dict[str, Dict[str, int]]:
+        out = {}
+        for lid in ids:
+            try:
+                got = self._call("GET", f"labels/{urllib.parse.quote(lid)}")
+            except NotFoundError:
+                continue
+            out[lid] = {"total": int(got.get("threadsTotal") or 0), "unread": int(got.get("threadsUnread") or 0),
+                        "messages": int(got.get("messagesTotal") or 0)}
+        return out
+
     def cursor(self) -> str:
         return str(self._call("GET", "profile").get("historyId") or "")
 
     def changes(self, cursor: str) -> Tuple[List[str], str]:
         tids, page, newest = [], "", cursor
+        self.touched = set()
         for _ in range(20):
             params = {"startHistoryId": cursor, "maxResults": "500"}
             if page:
@@ -290,6 +302,9 @@ class Gmail(Provider):
                         m = item.get("message", item)
                         if m.get("threadId") and m["threadId"] not in tids:
                             tids.append(m["threadId"])
+                        self.touched.update(item.get("labelIds") or [])      # (labelsAdded, labelsRemoved)
+                        if key != "messages":
+                            self.touched.update(m.get("labelIds") or [])
             newest = str(got.get("historyId") or newest)
             page = got.get("nextPageToken") or ""
             if not page:
