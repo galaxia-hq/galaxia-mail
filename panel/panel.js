@@ -289,9 +289,9 @@ pictures blocked until "Show images"). Links open through Galaxia (galaxia.ui.li
       <linearGradient id="zk" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="var(--s1)" stop-opacity=".08"/><stop offset="1" stop-color="var(--s4)" stop-opacity=".10"/></linearGradient></defs>
       <rect x="0" y="0" width="340" height="190" rx="22" fill="url(#zk)"/>
       <g class="sun"><circle cx="170" cy="118" r="38" fill="url(#zs)"/></g>
-      <path d="M0 132 C60 108 110 112 170 128 C230 144 280 120 340 110 L340 190 L0 190 Z" fill="var(--s3)" fill-opacity=".30"/>
-      <path d="M0 150 C70 132 130 150 190 152 C250 154 300 138 340 136 L340 190 L0 190 Z" fill="var(--s3)" fill-opacity=".45"/>
-      <path d="M0 168 C90 158 160 172 240 168 C290 166 320 160 340 158 L340 190 L0 190 Z" fill="var(--s6)" fill-opacity=".40"/>
+      <path d="M0 132 C60 108 110 112 170 128 C230 144 280 120 340 110 L340 190 L0 190 Z" style="fill:color-mix(in srgb, var(--s3) 32%, var(--surface))"/>
+      <path d="M0 150 C70 132 130 150 190 152 C250 154 300 138 340 136 L340 190 L0 190 Z" style="fill:color-mix(in srgb, var(--s3) 52%, var(--surface))"/>
+      <path d="M0 168 C90 158 160 172 240 168 C290 166 320 160 340 158 L340 190 L0 190 Z" style="fill:color-mix(in srgb, var(--s6) 55%, var(--surface))"/>
       <path d="M58 52 q6 -5 12 0 q6 -5 12 0" fill="none" stroke="var(--ink-2)" stroke-width="1.4" stroke-linecap="round" opacity=".45"/>
       <path d="M252 40 q5 -4 10 0 q5 -4 10 0" fill="none" stroke="var(--ink-2)" stroke-width="1.3" stroke-linecap="round" opacity=".35"/></svg>`;
     const t = document.createElement("template");
@@ -665,7 +665,7 @@ pictures blocked until "Show images"). Links open through Galaxia (galaxia.ui.li
         recent.length ? el("div", { class: "recent" }, recent.map((r) => el("button", { type: "button", class: "rec", onclick: () => openThread(r.id) },
           el("span", { class: "s" }, r.subject), el("span", { class: "d" }, W.rowTime(r.last))))) : el("div", { class: "facts" }, "Nothing else with them yet."),
         el("div", { class: "links" },
-          el("button", { type: "button", onclick: () => startSearch(`from:${c.address} OR to:${c.address}`) }, `Search mail with ${nameOf(p).split(" ")[0]}`),
+          el("button", { type: "button", onclick: () => startSearch(`from:${c.address} OR to:${c.address}`) }, `All mail with ${c.name || nameOf(p)}`),
           el("button", { type: "button", onclick: () => openCompose({ mode: "new", prefill: { to: [{ name: c.name, address: c.address }] } }) }, "Write to them"),
           el("button", { type: "button", onclick: () => toggleVip(c.address, !c.vip) }, c.vip ? "Remove from VIPs" : "Mark as VIP")));
     } catch { /* (the name and address stay) */ }
@@ -738,7 +738,7 @@ pictures blocked until "Show images"). Links open through Galaxia (galaxia.ui.li
   function pushUndo(text, run) {
     S.undos.push({ text, run });
     if (S.undos.length > 20) S.undos.shift();
-    toast(text, { action: "Undo", key: "Z", run: () => undo() });
+    toast(text, { id: "undo", action: "Undo", key: "Z", run: () => undo() });   // (one at a time: the latest)
   }
   async function undo() {
     const u = S.undos.pop();
@@ -1450,7 +1450,7 @@ pictures blocked until "Show images"). Links open through Galaxia (galaxia.ui.li
       el("p", { class: "lead" }, expired ? "Your Google sign-in expired or was turned off. Sign in again to keep your mail in sync."
         : "Mail uses your own Google Cloud OAuth client, so your mail goes straight from Google to this computer. Setting it up takes about five minutes."),
       expired ? "" : steps, expired ? "" : drop, err,
-      el("div", { class: "row", style: "display:flex;gap:8px;align-items:center" }, btn, expired ? el("span", { class: "d", style: "color:var(--muted);font-size:12px" }, `Client ${S.setup.client}`) : ""));
+      el("div", { style: "display:flex;gap:8px;align-items:center" }, btn, expired ? el("span", { class: "d", style: "color:var(--muted);font-size:12px" }, `Client ${S.setup.client}`) : ""));
   }
   async function signIn(json, err) {
     err.textContent = "";
