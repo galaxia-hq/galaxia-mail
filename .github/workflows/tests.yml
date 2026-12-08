@@ -90,7 +90,7 @@ jobs:
           python -m galaxia_app.conformance --app . -- python -m galaxia_mail.backend
       - name: Its panel linted (Galaxia's panel lint)
         run: python -m galaxia.testing.lint_panels
-      - name: Its browser tests (the sample mailbox: no Google account)
+      - name: Its browser tests (on the sample mailbox, no Google account)
         env:
           GALAXIA_PYTHON: python
         run: pnpm e2e
