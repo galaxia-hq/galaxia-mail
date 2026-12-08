@@ -18,10 +18,15 @@ JavaScript, HTML and CSS).
   search). The AI sorts new mail into them: mail that arrives after an account is connected. To have it sort what was
   already there, Settings → AI → "Also sort older mail" (the last week, 2 weeks, month, or the whole inbox; one AI
   request per 25 conversations, in the background, after new mail). Mail the AI hasn't sorted, or all of it with AI
-  sorting off, goes where Gmail's categories put it. Folders and your Gmail labels are on the left.
+  sorting off, goes where Gmail's categories put it. Each tab shows its unread and its total conversations, `3/25`,
+  over your whole inbox, not only the mail Mail keeps. Folders and your Gmail labels are on the left, with Gmail's own
+  unread counts.
+- **Long lists:** the inbox and each split load the next page as you scroll; older mail is fetched from Gmail as you
+  reach it.
 - **Keys:** `j`/`k` move, `Enter` opens, `Esc` goes back, `e` done, `Shift+E` not done, `h` snooze, `s` star, `u`
   unread, `l` label, `v` move, `#` trash, `z` undo, `/` search, `c` compose, `r` reply, `a` reply all, `f` forward, `x`
-  select, `Tab` next split, `?` Ask AI, `⌘K` every command.
+  select, `Tab` next split, `?` Ask AI, `⌘K` every command. Hovering a row shows its quick buttons: done, read or
+  unread, snooze, star, trash.
 - **Threads:** earlier messages folded, quoted text folded, attachments with image and PDF previews. HTML mail is shown
   in a sandboxed frame with no scripts, and pictures from the web stay hidden until you show them (once, or always for
   that sender). The sender's details and your recent threads with them are beside the thread.
@@ -87,6 +92,20 @@ itself.
 
 **Moving in:** a Mail that kept its own sign-in (`credentials.json` in its data folder) moves it into the shared
 folder on its first start, and keeps the old file as `credentials.moved.json`.
+
+### What Mail asks of Gmail
+
+Mail keeps a copy of your newest mail (the 100 newest inbox conversations, and 30 each of Sent, Starred and Drafts,
+when an account is first synced), then only what changes. Its numbers are your whole mailbox's, not that copy's:
+
+- **Inbox, Starred, Sent, Drafts, Spam, Trash and your labels:** Gmail's own numbers (`labels.get`, one call per
+  label), asked again for the labels a sync saw change, and for all of them every 30 minutes.
+- **Splits:** every conversation in your inbox listed by id, never read: the inbox, its unread, Gmail's categories and
+  each split of your own (`threads.list`, 500 ids a call). For an inbox of 5,000 that's about 25 calls, once. It's done
+  again only when the inbox stops adding up to Gmail's numbers, at most every 10 minutes.
+- **Every 30 seconds:** one `history.list` call; when something changed, each changed conversation and the numbers of
+  the labels it touched.
+- **Scrolling past the copy:** up to 100 older conversations fetched per page, 6 at a time.
 
 ## Install
 

@@ -509,6 +509,23 @@ class Sample(Provider):
             nxt = str(start + most) if start + most < len(hits) else ""
             return [(tid, v) for _, tid, v in got], nxt
 
+    def label_counts(self, ids: Iterable[str]) -> Dict[str, Dict[str, int]]:
+        with self.lock:
+            out = {}
+            known = set(SYSTEM) | {i for i, _, _ in self.state["labels"]}
+            for lid in ids:
+                if lid not in known:
+                    continue
+                total = unread = messages = 0
+                for t in self.state["threads"].values():
+                    has = self._labels_of(t)
+                    if lid in has:
+                        total += 1
+                        unread += "UNREAD" in has
+                        messages += sum(lid in m["labels"] for m in t["messages"])
+                out[lid] = {"total": total, "unread": unread, "messages": messages}
+            return out
+
     def _label_names(self) -> Dict[str, str]:
         return {n.lower(): i for i, n, _ in self.state["labels"]}
 

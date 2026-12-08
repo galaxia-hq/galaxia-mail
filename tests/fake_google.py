@@ -8,7 +8,11 @@ from the RFC 5322 bytes the app sends (as Gmail makes them), so the app's parsin
     g.revoke()                             the refresh token refused too (400 invalid_grant): signed out
     g.stop()                               gone: the network down
     g.add_user(address)                    another user, with a mailbox of their own (deliver(..., to=address);
-                                           expire(address), revoke(address): theirs only)"""
+                                           expire(address), revoke(address): theirs only)
+    g.relabel(tid, add, remove)            a thread's labels changed elsewhere (another client: a history entry)
+    g.count(label)                         Gmail's numbers for a label, as labels.get gives them (threads, unread)
+    g.page_most                            the most thread ids threads.list gives a call (Gmail's: 500), smaller
+                                           for a test to see the app page through them"""
 
 import base64
 import email
@@ -46,7 +50,8 @@ class Box:
         self.drafts: Dict[str, str] = {}          # draft id -> message id
         self.labels = [{"id": x, "name": x, "type": "system"} for x in
                        ("INBOX", "SENT", "DRAFT", "SPAM", "TRASH", "STARRED", "UNREAD", "IMPORTANT",
-                        "CATEGORY_PERSONAL", "CATEGORY_PROMOTIONS", "CATEGORY_UPDATES")]
+                        "CATEGORY_PERSONAL", "CATEGORY_PROMOTIONS", "CATEGORY_UPDATES",
+                        "CATEGORY_SOCIAL", "CATEGORY_FORUMS")]
         self.history: List[tuple] = []
         self.hid = 1000
         self.n = 0
@@ -72,6 +77,7 @@ class FakeGoogle:
         self.server = None
         self.revoked: List[str] = []              # refresh tokens revoked (POST /revoke), in order
         self.granting: Dict[str, List[str]] = {}  # sign-in code -> the scopes Google grants it (else Gmail's)
+        self.page_most = 500
 
     def add_user(self, address: str, send_as=()) -> Box:
         """Another user: their refresh token is "rt-<name>", their sign-in code "code-<name>" (<name>: the address
@@ -255,12 +261,12 @@ class FakeGoogle:
         return ""
 
     def deliver(self, frm: str, subject: str, text: str, labels=("INBOX", "UNREAD"), thread_id: str = "",
-                attach: Optional[tuple] = None, html: str = "", to: str = ME) -> dict:
-        """A message arriving in `to`'s mailbox (ME's by default)."""
+                attach: Optional[tuple] = None, html: str = "", to: str = ME, when: Optional[float] = None) -> dict:
+        """A message arriving in `to`'s mailbox (ME's by default), dated now or `when`."""
         from email.message import EmailMessage
         m = EmailMessage()
         m["From"], m["To"], m["Subject"] = frm, to, subject
-        m["Date"] = email.utils.formatdate(localtime=True)
+        m["Date"] = email.utils.formatdate(when, localtime=True)
         m["Message-ID"] = email.utils.make_msgid(domain="sender.example")
         m.set_content(text)
         if html:
@@ -277,6 +283,38 @@ class FakeGoogle:
 
     def labels_of(self, tid: str, user: str = ME) -> set:
         return set().union(*[set(m["labelIds"]) for m in self.boxes[user].messages.values() if m["threadId"] == tid])
+
+    def _by_thread(self, box: Box) -> Dict[str, List[dict]]:
+        out: Dict[str, List[dict]] = {}
+        for m in box.messages.values():
+            out.setdefault(m["threadId"], []).append(m)
+        return out
+
+    def relabel(self, tid: str, add=(), remove=(), user: str = ME) -> None:
+        """A thread's labels changed elsewhere (Gmail's web page, a phone): each of its messages', and a history
+        entry, as Gmail keeps one."""
+        with self.lock:
+            box = self.boxes[user]
+            for m in box.messages.values():
+                if m["threadId"] == tid:
+                    m["labelIds"] = [x for x in m["labelIds"] if x not in remove]
+                    m["labelIds"] += [x for x in add if x not in m["labelIds"]]
+            self._changed(box, tid)
+
+    def count(self, label: str, user: str = ME) -> dict:
+        """A label's numbers as Gmail's labels.get gives them: its threads (a thread has a label when a message of
+        it has), those with unread mail, and its messages."""
+        with self.lock:
+            box = self.boxes[user]
+            threads = unread = messages = 0
+            for msgs in self._by_thread(box).values():
+                has = set().union(*[set(m["labelIds"]) for m in msgs])
+                if label in has:
+                    threads += 1
+                    unread += "UNREAD" in has
+                    messages += sum(label in m["labelIds"] for m in msgs)
+            return {"id": label, "name": label, "threadsTotal": threads, "threadsUnread": unread,
+                    "messagesTotal": messages, "messagesUnread": 0}
 
     # -- OAuth's token endpoint
 
@@ -311,8 +349,9 @@ class FakeGoogle:
             raise KeyError(tid)
         return {"id": tid, "historyId": str(box.hid), "messages": msgs}
 
-    def _matches(self, box: Box, tid: str, q: str, labels: List[str]) -> bool:
-        has = self.labels_of(tid, box.me)
+    def _matches(self, box: Box, tid: str, q: str, labels: List[str], msgs: Optional[List[dict]] = None) -> bool:
+        msgs = msgs if msgs is not None else [m for m in box.messages.values() if m["threadId"] == tid]
+        has = set().union(*[set(m["labelIds"]) for m in msgs])
         if labels and not set(labels) <= has:
             return False
         words = (q or "").split()
@@ -324,11 +363,14 @@ class FakeGoogle:
             w = w.lstrip("-")
             if w.startswith("in:"):
                 ok = w[3:] == "anywhere" or {"draft": "DRAFT"}.get(w[3:], w[3:].upper()) in has
+            elif w.startswith("from:"):
+                ok = any(w[5:].lower() in h["value"].lower() for m in msgs for h in m["payload"]["headers"]
+                         if h["name"].lower() == "from")
             elif w.startswith("("):
                 continue
             else:
                 text = " ".join(m["snippet"] + " " + " ".join(h["value"] for h in m["payload"]["headers"])
-                                for m in box.messages.values() if m["threadId"] == tid).lower()
+                                for m in msgs).lower()
                 ok = w.lower() in text
             if ok == neg:
                 return False
@@ -349,12 +391,21 @@ class FakeGoogle:
                 lb = {"id": f"Label_{len(box.labels)}", "name": body["name"], "type": "user"}
                 box.labels.append(lb)
                 return 200, lb
+            if parts[0] == "labels" and len(parts) == 2 and method == "GET":
+                if not any(lb["id"] == parts[1] for lb in box.labels):
+                    raise KeyError(parts[1])
+                return 200, self.count(parts[1], user)
             if path == "threads" and method == "GET":
-                tids = [t for t in self.thread_ids(user) if self._matches(box, t, one("q"), q.get("labelIds") or [])]
-                tids.sort(key=lambda t: -max(int(m["internalDate"]) for m in box.messages.values()
-                                             if m["threadId"] == t))
-                most = int(one("maxResults") or 100)
-                return 200, {"threads": [{"id": t, "historyId": str(box.hid)} for t in tids[:most]]}
+                msgs = self._by_thread(box)
+                tids = [t for t in msgs if self._matches(box, t, one("q"), q.get("labelIds") or [], msgs[t])]
+                tids.sort(key=lambda t: (-max(int(m["internalDate"]) for m in msgs[t]), t))
+                most = min(int(one("maxResults") or 100), 500, self.page_most)
+                start = int(one("pageToken") or 0)
+                out = {"threads": [{"id": t, "historyId": str(box.hid)} for t in tids[start:start + most]],
+                       "resultSizeEstimate": len(tids)}
+                if start + most < len(tids):
+                    out["nextPageToken"] = str(start + most)
+                return 200, out
             if parts[0] == "threads" and len(parts) == 2:
                 return 200, self._thread(box, parts[1])
             if parts[0] == "threads" and len(parts) == 3:

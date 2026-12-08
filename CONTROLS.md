@@ -9,7 +9,8 @@ Mail's own agent really running (Claude Code, context model `claude-code/sonnet`
 
 Specs: **acc** `accounts.spec.ts` · **list** `controls-list.spec.ts` · **thr** `controls-thread.spec.ts` · **cmp**
 `controls-compose.spec.ts` · **set** `controls-settings.spec.ts` · **setup** `setup.spec.ts` (Mail on Google, no
-account) · **mail** `mail.spec.ts`.
+account) · **mail** `mail.spec.ts` · **cnt** `counts.spec.ts`. The numbers themselves, on a mailbox bigger than what
+Mail keeps: Python, `test_counts.py`.
 
 Results: **works** (as it should, nothing changed); **fixed** (it was broken: what was wrong is said); **new** (added
 with several accounts, or to fix a control that couldn't work).
@@ -19,7 +20,7 @@ with several accounts, or to fix a control that couldn't work).
 | Control | What it should do | How | Result |
 |---|---|---|---|
 | Folders button (☰) | Show or hide the folders; aria-expanded says which | list | works |
-| Split tabs (Important, Other, News, Notifications, one's own) | Open that split; its count | list, mail | works |
+| Split tabs (Important, Other, News, Notifications, one's own) | Open that split; its unread/total ("3/25") over the whole inbox, said in words to screen readers | list, mail, cnt | works; new: unread/total (it was the total of the threads Mail kept) |
 | "+" after the splits | Settings, at Splits, the name field focused | list | works |
 | Search button | Open the search field | set | works |
 | Ask AI button (Galaxia's mark) | Open or close Ask AI (aria-pressed); hidden when Ask AI is off | set | fixed: it stayed when Ask AI was off and only said so in a toast |
@@ -32,8 +33,8 @@ with several accounts, or to fix a control that couldn't work).
 | Compose | A new message | list (key C), acc | works |
 | All inboxes (with two accounts or more) | Every account's mail together, each row with its account's dot | acc | new |
 | An account (its colour dot, its unread count) | Only that account's mail, splits and counts | acc | new |
-| Inbox, Starred, Snoozed, Reminders, Sent, Drafts, Scheduled, Done, Spam, Trash | Open that folder (of the account in view) | list | works; fixed: from Settings or the sign-in screen a folder left the main area blank |
-| A label (under its account) | Its threads | list, acc | works (each account's labels listed under it: new) |
+| Inbox, Starred, Snoozed, Reminders, Sent, Drafts, Scheduled, Done, Spam, Trash | Open that folder (of the account in view); Inbox and Spam show their unread, Drafts its drafts, as Gmail counts them; the list's head says how many it has | list, cnt | works; fixed: from Settings or the sign-in screen a folder left the main area blank; new: Gmail's own numbers (Inbox's was the unread Mail kept) |
+| A label (under its account) | Its threads; its unread, as Gmail counts it | list, acc, cnt | works (each account's labels listed under it: new; its unread: new) |
 | An account's state, when it isn't fine ("Personal: Signed out") | Settings, at Accounts | not in a browser test: the sample's accounts never sign out (the state itself: Python, test_accounts) | new |
 | "Done by agents": Undo | Undo what an agent did | Python (undo_agent), mail | works |
 | Narrow: a click beside the folders | Close them | list | fixed: they stayed over the list |
@@ -46,6 +47,7 @@ with several accounts, or to fix a control that couldn't work).
 | Shift-click / Cmd or Ctrl-click a row | Select a range / one more | list | works |
 | A row's box (on hover) | Select it | list | works (keyboard: X) |
 | Done (hover) | Archive; Undo in its toast | list | works |
+| Mark read / Mark unread (hover) | Read or unread, the thread not opened; the row, its split's count and the Inbox count change at once; Undo in its toast | list | new |
 | Move to inbox (hover, in Done) | Back to the inbox | list | works |
 | Snooze (hover) | Its picker; the thread leaves until then | list | works |
 | Star / Unstar (hover) | Star or unstar | list | works |
@@ -53,6 +55,7 @@ with several accounts, or to fix a control that couldn't work).
 | Restore (hover, in Trash) | Out of Trash, to the inbox | list | new: nothing took a thread out of Trash ("Move to inbox" left it in Trash) |
 | Not spam (hover, in Spam) | Out of Spam, to the inbox | list | new: nothing took a thread out of Spam |
 | Unsnooze (hover, in Snoozed) | Back to the inbox now | list | new: nothing unsnoozed a thread |
+| The end of the inbox or a split: "Show 100 more", or scrolling to it | The next page; past what Mail keeps, older mail fetched from Gmail | cnt, Python (test_counts) | new: a list stopped at 100 |
 | An agent's new message, in Drafts | Open it to send, edit or discard | thr | fixed: mouse only; now Enter too |
 | A message of one's own drafts | Open it in the compose box | cmp | fixed: a new message's draft opened as an empty thread |
 | Scheduled: Edit | Take it back into a compose box | cmp | works |
@@ -184,7 +187,7 @@ Calendar (`panel/google-setup.js`); what it shows depends on what is there.
 | J K (Down Up), Enter, O, Esc | Move, open, back (in a thread: the next one) | list, mail | works |
 | E, Shift+E, #, !, S, U, Shift+U, H, Shift+H, L, V, X, Z | Done, inbox, trash (restore in Trash), spam (not spam in Spam), star, read/unread, snooze, unsnooze, label, move, select, undo | list | works; new: # and ! undo themselves in Trash and Spam, Shift+H |
 | G then I S T D E H ! | Inbox, Starred, Sent, Drafts, Done, Snoozed, Spam | list | works |
-| Tab, Shift+Tab | Next / previous split (from the list); from a focused button, focus moves on | list, mail | fixed: Tab and Enter were taken from focused buttons, so the keyboard couldn't move between them or press them (WebKit, as Safari, moves Tab to text fields only unless Full Keyboard Access is on) |
+| Tab, Shift+Tab | Next / previous split (from the list; from a folder, the first or the last split); from a focused button, focus moves on | list, mail | fixed: from a folder, Shift+Tab went to the last split but one; Tab and Enter were taken from focused buttons, so the keyboard couldn't move between them or press them (WebKit, as Safari, moves Tab to text fields only unless Full Keyboard Access is on) |
 | / C ? [ | Search, compose, Ask AI, folders | list | works |
 | Ctrl+1…9, Ctrl+0 | An account, All inboxes | acc | new |
 | Cmd/Ctrl+K, Cmd/Ctrl+Enter, Cmd/Ctrl+J, Cmd/Ctrl+B I U | Palette, send, Write with AI, format | set, cmp | works |
