@@ -111,6 +111,38 @@ test("Controls: a row's quick actions on hover, and Restore, Not spam and Unsnoo
   await expect(row("Coffee next week?")).toHaveCount(0);
 });
 
+test("Controls: a row's Mark read and Mark unread: the counts moved at once, its thread not opened", async ({ page }) => {
+  const { panel, instance } = await opened(page);
+  const st = (await appGet(panel, instance, "state")).counts;
+  const imp = st.splits.important, inbox = st.folders.inbox;
+  const tab = panel.getByRole("tab", { name: /^Important,/ });
+  const inboxN = panel.locator("#nav .nav-item:not(.acct)", { hasText: /^Inbox/ }).locator(".n");
+  await expect(tab.locator(".n")).toHaveText(`${imp.unread}/${imp.total}`);
+  const subject = (await panel.locator("#list .row.unread .subj").first().textContent()) || "";
+  const row = panel.locator("#list .row", { hasText: subject });
+  // unread: Mark read
+  await row.hover();
+  await row.getByRole("button", { name: "Mark read (U)" }).click();
+  await expect(row).not.toHaveClass(/unread/);
+  await expect(tab.locator(".n")).toHaveText(`${imp.unread - 1}/${imp.total}`);
+  await expect(inboxN).toHaveText(inbox.unread - 1 ? String(inbox.unread - 1) : "");
+  await expect(panel.locator("#thread")).toBeHidden();
+  await expect(panel.locator("#list")).toBeVisible();
+  await expect(panel.locator("#toasts")).toContainText("Marked read");
+  await expect.poll(async () => (await appGet(panel, instance, "state")).counts.splits.important.unread).toBe(imp.unread - 1);
+  // read: Mark unread
+  await row.hover();
+  await row.getByRole("button", { name: "Mark unread (U)" }).click();
+  await expect(row).toHaveClass(/unread/);
+  await expect(tab.locator(".n")).toHaveText(`${imp.unread}/${imp.total}`);
+  await expect(inboxN).toHaveText(String(inbox.unread));
+  await expect(panel.locator("#thread")).toBeHidden();
+  await expect.poll(async () => (await appGet(panel, instance, "state")).counts.folders.inbox.unread).toBe(inbox.unread);
+  // and Undo in its toast: read again
+  await panel.locator("#toasts").getByRole("button", { name: /Undo/ }).click();
+  await expect(row).not.toHaveClass(/unread/);
+});
+
 test("Controls: a row drawn again under the pointer (its AI summary come) keeps its hover, and a click being made", async ({ page }) => {
   // (the list is drawn again whenever the backend tells of a change -- the AI's sorting started or done, new mail; a
   // row whose markup changed was a new node then: its quick buttons gone from under the pointer, and a click being

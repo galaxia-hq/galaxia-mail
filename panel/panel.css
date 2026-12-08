@@ -46,7 +46,10 @@ a { color: var(--md-link); }
   border-radius: 7px; white-space: nowrap; color: var(--ink-2); font-weight: 500; }
 .split:hover { background: var(--wash); color: var(--ink); }
 .split .n { font-size: 11.5px; color: var(--muted); font-variant-numeric: tabular-nums; font-weight: 500; }
-.split.has-unread .n { color: var(--accent); font-weight: 650; }
+.split .n:empty { display: none; }
+/* unread/total: the unread in the accent colour when any, the total muted */
+.split.has-unread .n .u { color: var(--accent); font-weight: 650; }
+.split .n .of { color: var(--muted); }
 .split[aria-selected="true"] { color: var(--ink); }
 .split[aria-selected="true"]::after { content: ""; position: absolute; left: 10px; right: 10px; bottom: -8px; height: 2px;
   border-radius: 2px; background: var(--ink); }
@@ -162,6 +165,9 @@ a { color: var(--md-link); }
 @keyframes rise { from { transform: translateY(16px); opacity: 0; } to { transform: none; opacity: 1; } }
 @media (prefers-reduced-motion: reduce) { .zero .sun { animation: none; } }
 .empty { padding: 60px 24px; text-align: center; color: var(--muted); }
+/* the end of a tab's list read so far: how many of its threads are shown, and the next page */
+.list .more { display: flex; align-items: center; justify-content: center; gap: 12px; padding: 14px 22px 4px;
+  color: var(--muted); font-size: 12px; font-variant-numeric: tabular-nums; }
 
 /* -- the thread */
 .thread { flex: 1; overflow-y: auto; padding: 0 0 80px; }

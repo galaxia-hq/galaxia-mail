@@ -1,5 +1,6 @@
-/* The Mail panel: the user's Gmail, Superhuman-style -- splits across the top, the folders beside (and, with two
-accounts or more, "All inboxes" and each account above them), the list or the open thread, the sender beside that;
+/* The Mail panel: the user's Gmail, Superhuman-style -- splits across the top (each with its unread/total over the
+whole inbox), the folders beside (and, with two accounts or more, "All inboxes" and each account above them; the
+inbox's, Spam's and each label's unread as Gmail counts them), the list or the open thread, the sender beside that;
 keyboard-first, with a command palette (⌘K). AI is shown with Galaxia's own mark (galaxia.svg). What a message says is drawn as DOM nodes
 from its text, never as HTML; a message's HTML is drawn in a sandboxed frame (srcdoc, no scripts, a strict CSP, remote
 pictures blocked until "Show images"). Links open through Galaxia (galaxia.ui.link). It reaches its backend
@@ -34,6 +35,7 @@ pictures blocked until "Show images"). Links open through Galaxia (galaxia.ui.li
     label: `<path d="M2.5 3.5v4l6 6 5-5-6-6h-4z"/><circle cx="5.3" cy="5.8" r=".9" fill="currentColor"/>`,
     move: `<path d="M2 4.5h4.2L7.6 6H14v6.5H2z"/><path d="M7 9.2h4M9.5 7.6l1.6 1.6-1.6 1.6"/>`,
     unread: `<rect x="2.2" y="3.5" width="11.6" height="9" rx="1.6"/><path d="M2.8 4.5 8 8.6l5.2-4.1"/>`,
+    read: `<path d="M2.2 6.6 8 2.6l5.8 4v6.2a.8.8 0 01-.8.8H3a.8.8 0 01-.8-.8z"/><path d="M2.6 7 8 10.6 13.4 7"/>`,
     back: `<path d="M13 8H3.5M7.5 4 3.5 8l4 4"/>`,
     reply: `<path d="M6.5 4 2.8 7.6l3.7 3.6"/><path d="M3 7.6h6.2c2.6 0 4.3 1.6 4.3 4.4"/>`,
     replyAll: `<path d="M8.5 4 4.8 7.6l3.7 3.6M5.5 4 1.8 7.6l3.7 3.6"/><path d="M5 7.6h5.2c2.6 0 4 1.6 4 4.4"/>`,
@@ -99,7 +101,7 @@ pictures blocked until "Show images"). Links open through Galaxia (galaxia.ui.li
     accounts: [], scope: keep.get("scope", ""),
     drafts: new Map(), activity: [], held: [],
     view: keep.get("view", "split:important"),
-    rows: [], cur: 0, picked: new Set(), anchor: null, loading: false, listError: "",
+    rows: [], cur: 0, picked: new Set(), anchor: null, loading: false, listError: "", most: 100, more: false, behind: 0, paging: false,
     open: null, thread: null, threadError: "", folded: new Set(), shownQuotes: new Set(), shownImages: new Set(),
     triaging: new Set(), asks: [], compose: null, search: "", searches: [],
     navOpen: keep.get("nav", window.innerWidth > 900), screen: null, undos: [], mode: "whole", attached: [],
@@ -151,20 +153,44 @@ pictures blocked until "Show images"). Links open through Galaxia (galaxia.ui.li
   function noAccount() {
     if (S.setup && S.setup.provider === "sample") showSettings("accounts"); else showScreen(setupScreen);
   }
+  // the inbox and its splits: their counts are of the whole inbox, and their lists are read a page at a time
+  const paged = (v) => v === "inbox" || isSplit(v);
+  const ZERO = { total: 0, unread: 0 };
+  // a list's counts, of what is in view (every account's, or the scoped one's): a split's (over the whole inbox),
+  // the inbox's or a folder's (Gmail's own numbers), a label's (Gmail's); null where there are none
+  function viewCount(v) {
+    const c = cnt();
+    if (isSplit(v)) return (c.splits || {})[v.slice(6)] || ZERO;
+    if (v === "inbox") return (c.folders || {}).inbox || { total: Object.values(c.splits || {}).reduce((a, x) => a + (x.total || 0), 0), unread: Object.values(c.splits || {}).reduce((a, x) => a + (x.unread || 0), 0) };
+    const folder = { starred: "starred", sent: "sent", drafts: "drafts", spam: "spam", trash: "trash" }[v];
+    if (folder) return (c.folders || {})[folder] || null;
+    if (v.startsWith("label:")) { const { a, lb } = labelOf(v); return a && lb ? (((S.counts.accounts || {})[a.key] || {}).labels || {})[lb.id] || null : null; }
+    return null;
+  }
+  const num = (n) => Number(n || 0).toLocaleString("en-US");
+  const countWords = (c) => (c.total ? `${num(c.unread)} unread of ${num(c.total)} conversations` : "no conversations");
   function drawBar() {
     const box = $("splits");
     $("search-btn").hidden = none();
     if (none()) { window.agKit.patch(box, []); $("ask-btn").hidden = true; return; }
-    const kids = S.splits.map((s, i) => {
-      const c = (cnt().splits || {})[s.id] || { total: 0, unread: 0 };
-      const on = S.view === `split:${s.id}` && !S.screen;
+    // each split's tab: its name, then unread/total over the whole inbox ("3/25": the unread in the accent colour
+    // when any; nothing when the split is empty). Its accessible name starts with its name and says the counts in words.
+    const kids = S.splits.map((s) => {
+      const v = `split:${s.id}`, c = viewCount(v);
       return el("button", {
-        type: "button", role: "tab", class: `split${c.unread ? " has-unread" : ""}`, "aria-selected": String(on), "data-split": s.id,
-        title: i < 9 ? `${s.name} (Tab / Shift+Tab)` : s.name, onclick: () => go(`split:${s.id}`),
-      }, s.name, el("span", { class: "n" }, c.total ? String(c.total) : ""));
+        type: "button", role: "tab", class: `split${c.unread ? " has-unread" : ""}`, "aria-selected": String(S.view === v && !S.screen), "data-split": s.id,
+        "aria-label": `${s.name}, ${countWords(c)}`, title: `${s.name}: ${countWords(c)} in your inbox (Tab / Shift+Tab)`, onclick: () => go(v),
+      }, s.name, el("span", { class: "n" }, c.total ? [el("span", { class: "u" }, num(c.unread)), el("span", { class: "of" }, `/${num(c.total)}`)] : ""));
     });
     kids.push(el("button", { type: "button", class: "split add", title: "Add a split", "aria-label": "Add a split", onclick: () => showSettings("splits") }, icon("plus", 14)));
     window.agKit.patch(box, kids);
+    // the tab in view kept in sight when the bar scrolls (a narrow panel)
+    const on = box.querySelector('[aria-selected="true"]');
+    if (on) {
+      const b = box.getBoundingClientRect(), t = on.getBoundingClientRect();
+      if (t.left < b.left) box.scrollLeft -= b.left - t.left + 8;
+      else if (t.right > b.right - 18) box.scrollLeft += t.right - b.right + 18;
+    }
     $("ask-btn").hidden = !(S.settings.ai || {}).ask;      // (Ask AI turned off in settings: its button gone)
   }
 
@@ -172,12 +198,14 @@ pictures blocked until "Show images"). Links open through Galaxia (galaxia.ui.li
     $("app").classList.toggle("nav-closed", !S.navOpen);
     $("nav-btn").setAttribute("aria-expanded", String(S.navOpen));
     const c = cnt();
-    const inboxUnread = Object.values(c.splits || {}).reduce((a, x) => a + (x.unread || 0), 0);
-    const n = { inbox: inboxUnread, snoozed: c.snoozed, reminders: c.reminders, drafts: c.drafts, scheduled: c.scheduled };
+    // as Gmail shows them: the inbox's unread (Gmail's own number, the whole inbox), Spam's unread, Drafts'; then
+    // Mail's own: snoozed, reminders due, scheduled
+    const n = { inbox: viewCount("inbox").unread, spam: ((c.folders || {}).spam || {}).unread, snoozed: c.snoozed, reminders: c.reminders,
+      drafts: c.drafts, scheduled: c.scheduled };
     const closeNarrow = () => { if (window.innerWidth <= 760) toggleNav(false); };
     const item = (v, name, ic, count, extra = {}) => el("button", {
       type: "button", class: "nav-item", "aria-current": String(S.view === v && !S.screen), onclick: () => { go(v); closeNarrow(); }, ...extra,
-    }, ic, el("span", { class: "nm" }, name), el("span", { class: "n" }, count ? String(count) : ""));
+    }, ic, el("span", { class: "nm" }, name), el("span", { class: "n" }, count ? num(count) : ""));
     const kids = none() ? [] : [
       el("div", { class: "nav-head" }, el("button", { type: "button", class: "compose-btn", onclick: () => openCompose({ mode: "new" }) }, icon("draft", 14), "Compose", el("kbd", {}, "C"))),
     ];
@@ -187,7 +215,7 @@ pictures blocked until "Show images"). Links open through Galaxia (galaxia.ui.li
       const one = (key, name, dot, unread, i) => el("button", {
         type: "button", class: "nav-item acct", "aria-current": String(key === "all" ? !k : k === key), "data-account": key,
         title: `${name} (Ctrl+${i})`, onclick: () => { scopeTo(key); closeNarrow(); },
-      }, dot, el("span", { class: "nm" }, name), el("span", { class: "n" }, unread ? String(unread) : ""));
+      }, dot, el("span", { class: "nm" }, name), el("span", { class: "n" }, unread ? num(unread) : ""));
       kids.push(el("div", { class: "accts", role: "group", "aria-label": "Accounts" },
         one("all", "All inboxes", icon("inbox"), Object.values(per).reduce((t, x) => t + (x.unread || 0), 0), 0),
         ...S.accounts.map((a, i) => one(a.key, shown(a), acctDot(a, 9), (per[a.key] || {}).unread, i + 1))));
@@ -198,7 +226,8 @@ pictures blocked until "Show images"). Links open through Galaxia (galaxia.ui.li
       kids.push(el("div", { class: "nav-sec" }, "Labels"));
       for (const a of withLabels) {      // each account's labels under it
         if (many()) kids.push(el("div", { class: "nav-sub" }, acctDot(a, 7), shown(a)));
-        for (const lb of a.labels) kids.push(item(`label:${a.key}/${lb.id}`, lb.name, el("span", { class: "sw", style: lb.color ? `--c:${lb.color}` : "" }), 0));
+        const own = ((S.counts.accounts || {})[a.key] || {}).labels || {};      // (each label's unread, as Gmail counts it)
+        for (const lb of a.labels) kids.push(item(`label:${a.key}/${lb.id}`, lb.name, el("span", { class: "sw", style: lb.color ? `--c:${lb.color}` : "" }), (own[lb.id] || {}).unread));
       }
     } else if (!S.accounts.length && S.labels.length) {
       kids.push(el("div", { class: "nav-sec" }, "Labels"));
@@ -257,6 +286,7 @@ pictures blocked until "Show images"). Links open through Galaxia (galaxia.ui.li
       ...(r.trash ? [quickBtn("undo", "Restore (#)", () => act("untrash", [r.id]))] : r.spam ? [quickBtn("inbox", "Not spam (!)", () => act("not_spam", [r.id]))]
         : r.snoozed ? [quickBtn("inbox", "Unsnooze (Shift+H)", () => act("unsnooze", [r.id]))]
           : r.inbox ? [quickBtn("done", "Done (E)", () => act("done", [r.id]))] : [quickBtn("inbox", "Move to inbox (Shift+E)", () => act("inbox", [r.id]))]),
+      r.unread ? quickBtn("read", "Mark read (U)", () => act("read", [r.id])) : quickBtn("unread", "Mark unread (U)", () => act("unread", [r.id])),
       quickBtn("snooze", "Snooze (H)", (e) => snoozePicker([r.id], e.currentTarget)),
       quickBtn(r.starred ? "starOn" : "star", r.starred ? "Unstar (S)" : "Star (S)", () => act(r.starred ? "unstar" : "star", [r.id])),
       quickBtn("trash", "Trash (#)", () => act("trash", [r.id])));
@@ -339,7 +369,7 @@ pictures blocked until "Show images"). Links open through Galaxia (galaxia.ui.li
     const box = $("list");
     box.classList.toggle("selecting", S.picked.size > 0);
     const head = el("div", { class: "list-head" }, el("h2", {}, viewName(S.view)),
-      S.view === "drafts" || S.view === "scheduled" || isSplit(S.view) ? "" : el("span", { class: "sub" }, S.loading ? "" : `${S.rows.length}${S.rows.length >= 100 ? "+" : ""}`),
+      S.view === "scheduled" || S.loading ? "" : el("span", { class: "sub" }, headCount()),
       el("span", { class: "grow" }), S.picked.size ? selBar() : "");
     if (S.view === "scheduled") { drawScheduled(box, head); return; }
     if (S.loading && !S.rows.length) { window.agKit.patch(box, [head, ...placeholders()]); return; }
@@ -354,9 +384,24 @@ pictures blocked until "Show images"). Links open through Galaxia (galaxia.ui.li
       return;
     }
     const kids = [head, ...extra, ...S.rows.map(rowEl)];
+    const n = left();
+    if (n || S.paging) {      // (more of the list's threads than read: the next page, also read as it's scrolled to its end)
+      kids.push(el("div", { class: "more", "aria-live": "polite" }, el("span", {}, `${num(S.rows.length)} of ${num(S.rows.length + n)}`),
+        el("button", { type: "button", class: "btn quiet", disabled: !!S.paging, onclick: () => more() }, S.paging ? "Loading…" : `Show ${num(Math.min(PAGE, n))} more`)));
+    }
     window.agKit.patch(box, keepRows(box, kids));
     const c = $(`row-${S.rows[S.cur] && S.rows[S.cur].id}`);
     if (c) c.scrollIntoView({ block: "nearest" });
+  }
+  // the list's head: how many conversations it has (Gmail's own numbers, or the splits' over the whole inbox), and how
+  // many are shown when that's fewer; else, where nothing counts it, the rows read
+  function headCount() {
+    if (S.view === "drafts") return "";          // (the folders' Drafts says how many)
+    const c = viewCount(S.view);
+    if (!c) return `${S.rows.length}${S.rows.length >= 100 ? "+" : ""}`;
+    if (!c.total) return "";
+    const n = S.rows.length;
+    return `${n && n < c.total ? `${num(n)} of ` : ""}${num(c.total)}${c.unread && !isSplit(S.view) ? ` · ${num(c.unread)} unread` : ""}`;
   }
   function emptyWords() {
     return { starred: "No starred mail.", snoozed: "Nothing snoozed. Press H on a thread to bring it back later.",
@@ -415,6 +460,8 @@ pictures blocked until "Show images"). Links open through Galaxia (galaxia.ui.li
 
   // a list opened: drawn from what is kept first, then asked again
   let listAsk = 0;
+  // All and the splits (what the tabs count) are read a page at a time: more as the list is scrolled to its end
+  const PAGE = 100;
   async function go(view, opts = {}) {
     if (none()) { noAccount(); return; }
     if (S.compose && !S.compose.inline && opts.keepCompose !== true) { /* a new message stays open over the list */ }
@@ -423,6 +470,7 @@ pictures blocked until "Show images"). Links open through Galaxia (galaxia.ui.li
     closeThread(false);
     $("list").hidden = false;              // (from a screen -- settings, sign-in -- the list shown again)
     if (view !== S.view) { S.picked.clear(); S.cur = 0; S.rows = []; }
+    S.most = PAGE; S.more = false; S.behind = 0; S.paging = false;
     S.view = view;
     if (!view.startsWith("search:")) keep.set("view", view);
     $("searchbar").hidden = !view.startsWith("search:");
@@ -435,11 +483,21 @@ pictures blocked until "Show images"). Links open through Galaxia (galaxia.ui.li
     S.loading = true; S.listError = "";
     drawList();
     try {
-      const got = await get(`list?${q({ view, account: scoped() })}`);
+      const most = paged(view) ? S.most : undefined;
+      let got = await get(`list?${q({ view, account: scoped(), most })}`);
       if (ask !== listAsk) return;
+      if (paged(view) && got.behind && (got.rows || []).length < most) {
+        // short of a page, with more of it in the mailbox than kept: what's kept drawn, then the next ones fetched
+        S.rows = got.rows || []; S.loading = false; S.paging = true; S.behind = got.behind; S.more = true;
+        drawList();
+        got = await get(`list?${q({ view, account: scoped(), most, past: 1 })}`);
+        if (ask !== listAsk) return;
+      }
       if (view === "scheduled") S.held = (S.held || []).filter((h) => h.kind !== "later").concat(got.held || []);
       else S.rows = got.rows || [];
-      S.loading = false;
+      S.behind = got.behind || 0;
+      S.more = !!most && (S.rows.length >= most || S.behind > 0);      // (a whole page came, or the mailbox has more)
+      S.loading = false; S.paging = false;
       if (S.cur >= S.rows.length) S.cur = Math.max(0, S.rows.length - 1);
       drawList();
       if (!isSplit(view) && !["inbox", "scheduled", "reminders"].includes(view) && !opts.cachedOnly) {
@@ -451,10 +509,28 @@ pictures blocked until "Show images"). Links open through Galaxia (galaxia.ui.li
       }
     } catch (e) {
       if (ask !== listAsk) return;
-      S.loading = false; S.listError = why(e);
+      S.loading = false; S.paging = false; S.listError = why(e);
       drawList();
     }
   }
+  // how many of the inbox's or a split's conversations aren't in the list yet (its count less the rows read, or at
+  // least those the mailbox has past what's kept), when there may be more
+  function left() {
+    if (!S.more || !paged(S.view)) return 0;
+    return Math.max(0, viewCount(S.view).total - S.rows.length, S.behind || 0);
+  }
+  // the next page read, the rows already there kept (the cursor and the scroll stay)
+  function more() {
+    if (S.paging || !left()) return;
+    S.paging = true;
+    S.most += PAGE;
+    drawList();
+    loadList({ cachedOnly: true });
+  }
+  $("list").addEventListener("scroll", () => {
+    const box = $("list");
+    if (box.scrollTop + box.clientHeight > box.scrollHeight - 600) more();
+  }, { passive: true });
   function belongs(r) {
     const v = S.view;
     if (scoped() && r.account && r.account !== scoped()) return false;
@@ -853,12 +929,42 @@ pictures blocked until "Show images"). Links open through Galaxia (galaxia.ui.li
     const r = S.rows[S.cur];
     return r ? [r.id] : [];
   }
+  // the counts moved at once by an action on a row -- its split's, the inbox's, Starred's and its labels', in every
+  // account's and its own -- until the backend's (Gmail's) come with its answer
+  const MOVES = { read: { unread: false }, unread: { unread: true }, star: { starred: true }, unstar: { starred: false },
+    done: { inbox: false }, snooze: { inbox: false }, move: { inbox: false }, trash: { inbox: false }, spam: { inbox: false },
+    inbox: { inbox: true }, unsnooze: { inbox: true }, untrash: { inbox: true }, not_spam: { inbox: true } };
+  function moveCounts(r, action) {
+    const to = MOVES[action];
+    if (!to) return;
+    const was = { inbox: !!r.inbox && !r.spam && !r.trash, unread: !!r.unread, starred: !!r.starred };
+    const now = { ...was, ...to };
+    const shift = (o, a, b) => {
+      if (!o) return;
+      o.total = Math.max(0, (o.total || 0) + (b ? 1 : 0) - (a ? 1 : 0));
+      o.unread = Math.max(0, (o.unread || 0) + (b && now.unread ? 1 : 0) - (a && was.unread ? 1 : 0));
+    };
+    const own = (S.counts.accounts || {})[r.account];
+    for (const c of [S.counts, own]) {
+      if (!c) continue;
+      shift((c.splits || {})[r.split], was.inbox, now.inbox);
+      shift((c.folders || {}).inbox, was.inbox, now.inbox);
+      shift((c.folders || {}).starred, was.starred, now.starred);
+      for (const lb of r.labels || []) shift((c.labels || {})[c === own ? lb.id : `${r.account}/${lb.id}`], true, true);
+    }
+    if (own && own.folders && own.folders.inbox) own.unread = own.folders.inbox.unread;
+  }
   async function act(action, ids, opts = {}) {
     if (!ids.length) return;
     const before = S.rows.slice(), cur = S.cur, wasOpen = S.open;
+    const countsBefore = JSON.parse(JSON.stringify(S.counts));
     const gone = removesFrom(action, S.view);
     const local = { star: { starred: true }, unstar: { starred: false }, read: { unread: false }, unread: { unread: true },
       done: { inbox: false }, inbox: { inbox: true } }[action];
+    const moved = new Set();
+    for (const r of [...S.rows, ...(S.thread ? [S.thread.thread] : [])]) {
+      if (ids.includes(r.id) && !moved.has(r.id) && r.split !== undefined) { moved.add(r.id); moveCounts(r, action); }
+    }
     for (const r of S.rows) if (ids.includes(r.id) && local) Object.assign(r, local);
     if (S.thread && ids.includes(S.thread.thread.id) && local) Object.assign(S.thread.thread, local);
     if (gone) {
@@ -871,7 +977,7 @@ pictures blocked until "Show images"). Links open through Galaxia (galaxia.ui.li
         if (next && !opts.stay) openThread(next.id); else closeThread(false);
       }
     }
-    drawList(); if (S.open) drawThread();
+    drawBar(); drawNav(); drawList(); if (S.open) drawThread();
     const asked = post("act", { action, threads: ids, label: opts.label || "", until: opts.until || null });
     // its Undo offered at once, as the list changed at once (it waits for the change itself to be done)
     const n = ids.length > 1 ? ` ${ids.length} threads` : "";
@@ -886,7 +992,8 @@ pictures blocked until "Show images"). Links open through Galaxia (galaxia.ui.li
     try {
       got = await asked;
     } catch (e) {
-      S.rows = before; S.cur = cur;
+      S.rows = before; S.cur = cur; S.counts = countsBefore;
+      drawBar(); drawNav();
       if (entry) { S.undos = S.undos.filter((x) => x !== entry); const t = document.querySelector('#toasts [data-id="undo"]'); if (t) t.remove(); }
       drawList();
       toast(`Couldn't do that: ${why(e)}`);
@@ -1836,10 +1943,11 @@ pictures blocked until "Show images"). Links open through Galaxia (galaxia.ui.li
 
   // ---------------------------------------------------------------- keys (only when not typing; others pass to the page)
   const typing = (t) => t && (t.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(t.tagName));
+  // Tab / Shift+Tab: the next or previous split, round again; from a folder, the first split or the last
   function nextSplit(d) {
     if (!S.splits.length) return;
     const i = S.splits.findIndex((s) => `split:${s.id}` === S.view);
-    const n = S.splits[(i + d + S.splits.length) % S.splits.length] || S.splits[0];
+    const n = i >= 0 ? S.splits[(i + d + S.splits.length) % S.splits.length] : S.splits[d > 0 ? 0 : S.splits.length - 1];
     go(`split:${n.id}`);
   }
   function move(d) {
@@ -1852,6 +1960,7 @@ pictures blocked until "Show images"). Links open through Galaxia (galaxia.ui.li
     if (!S.rows.length) return;
     S.cur = Math.max(0, Math.min(S.rows.length - 1, S.cur + d));
     drawList();
+    if (d > 0 && S.cur >= S.rows.length - 5) more();     // (near the end of what's read: the next page)
   }
   // # and ! undo themselves on a thread already in Trash or Spam: Restore, Not spam
   function rowsOf(ids) { return [...S.rows.filter((r) => ids.includes(r.id)), ...(S.thread && ids.includes(S.thread.thread.id) ? [S.thread.thread] : [])]; }
@@ -1953,7 +2062,7 @@ pictures blocked until "Show images"). Links open through Galaxia (galaxia.ui.li
         if (S.compose) drawCompose();
         break;
       }
-      case "synced": if (S.setup) S.setup.last_sync = x.at; drawNav(); break;
+      case "synced": if (S.setup) S.setup.last_sync = x.at; drawNav(); if (x.counts) { drawBar(); drawList(); } break;
       case "threads": case "activity": {
         mergeRows(x.rows);
         if (x.triaged) for (const id of x.triaged) S.triaging.delete(id);
