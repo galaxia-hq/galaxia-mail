@@ -34,7 +34,9 @@ test("Compose: recipients, Cc Bcc, subject, the toolbar, a file, send later and 
   await to.evaluate((n) => {
     const dt = new DataTransfer();
     dt.setData("text/plain", "Leo Park <leo@lumen-studio.example>, nina.okafor@northwind.example");
-    n.dispatchEvent(new ClipboardEvent("paste", { clipboardData: dt, bubbles: true, cancelable: true }));
+    const ev = new Event("paste", { bubbles: true, cancelable: true });   // (a paste as each engine hands it on)
+    Object.defineProperty(ev, "clipboardData", { value: dt });
+    n.dispatchEvent(ev);
   });
   await expect(c.locator(".pchip")).toHaveText([/Leo Park/, /nina.okafor/]);
   // Cc Bcc
@@ -205,4 +207,18 @@ test("Compose: a draft kept when closed, opened from Drafts and discarded; Esc f
   await expect(panel.locator("#toasts")).toContainText("Unscheduled");
   await expect(panel.locator("#list .row", { hasText: "Monday note" })).toHaveCount(0);
   expect((await appGet(panel, instance, "state")).counts.scheduled).toBe(0);
+});
+
+test("Compose: an address typed and Send pressed straight away -- the address is sent to", async ({ page }) => {
+  const { panel, instance } = await opened(page, { undo_seconds: 0 });
+  await page.keyboard.press("c");
+  const c = panel.locator("#compose");
+  await c.getByLabel("Subject").fill("Straight away");
+  await c.locator(".editor").click();
+  await page.keyboard.type("Hello.");
+  await c.getByLabel("To", { exact: true }).fill("leo@lumen-studio.example");
+  await c.locator(".c-foot .btn.primary").click();               // (from the To field, before it made a chip)
+  await expect(panel.locator("#toasts")).toContainText("Sent", { timeout: 15_000 });
+  const sent = (await appGet(panel, instance, "list?view=sent")).rows.find((r: { subject: string }) => r.subject === "Straight away");
+  expect(sent).toBeTruthy();
 });

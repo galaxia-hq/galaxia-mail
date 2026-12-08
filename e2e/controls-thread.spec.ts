@@ -159,6 +159,14 @@ test("Thread: the AI's summary and suggested replies, and an agent's draft edite
   await expect(panel.locator(".summary img.gx")).toBeVisible();
   await panel.locator(".reply-chip", { hasText: "Can we do Thursday?" }).click();
   await expect(panel.locator(".compose.inline .editor")).toHaveText("Can we do Thursday?");
+  // the thread told of again while the reply is written (the AI sorting it once more): the reply stays, as written
+  await expect(panel.locator(".compose.inline .editor")).toBeFocused();
+  await page.keyboard.press("End");
+  await page.keyboard.type(" Or Friday.");
+  await tool(page, instance, "triage", { threads: [{ id: "t-coffee", summary: "Sam asks for coffee, Tue-Thu" }] });
+  await expect(panel.locator(".summary")).toContainText("Sam asks for coffee, Tue-Thu");
+  await expect(panel.locator(".compose.inline .editor")).toHaveText("Can we do Thursday? Or Friday.");
+  await expect(panel.locator(".compose.inline .editor")).toBeFocused();
   await panel.locator(".compose.inline").getByRole("button", { name: "Discard draft" }).click();
   // an agent's draft in the thread: Edit opens it to change; Discard tells the agent
   await tool(page, instance, "draft", { thread: "t-coffee", text: "Tuesday at 9 works for me!" });
@@ -175,6 +183,12 @@ test("Thread: the AI's summary and suggested replies, and an agent's draft edite
   await expect(panel.locator("#toasts")).toContainText("Draft discarded. The agent was told.");
   await expect(card).toHaveCount(0);
   expect((await appGet(panel, instance, "state")).drafts).toEqual([]);
+  // an agent's draft made while its thread isn't open: said in a toast, whose Open opens it
+  await panel.getByRole("button", { name: "Back to the list (Esc)" }).click();
+  await tool(page, instance, "draft", { thread: "t-review", text: "I'll bring the numbers." });
+  await panel.locator("#toasts").getByRole("button", { name: "Open" }).click();
+  await expect(panel.locator(".t-title h1")).toHaveText("Design review: Thursday 2pm");
+  await expect(panel.locator(".agent-draft")).toContainText("I'll bring the numbers.");
   // an agent's new message (no thread): in Drafts, opened by keyboard
   await tool(page, instance, "draft", { to: ["leo@lumen-studio.example"], subject: "Prints", text: "Are the prints ready?" });
   await panel.locator("#nav .nav-item", { hasText: /^Drafts/ }).click();

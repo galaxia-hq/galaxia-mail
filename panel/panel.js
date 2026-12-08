@@ -86,6 +86,7 @@ pictures blocked until "Show images"). Links open through Galaxia (galaxia.ui.li
   function face(p, cls = "av") {
     return el("span", { class: cls, "aria-hidden": "true", style: `--h:${hue((p && p.address) || nameOf(p))}` }, initials(nameOf(p)));
   }
+  const cap = (x) => (x ? x[0].toUpperCase() + x.slice(1) : x);
   function said(p) { return p ? (p.name ? `${p.name} <${p.address}>` : p.address) : ""; }
   // the user's own addresses: every account's, and each it sends from
   const mine = () => new Set(S.accounts.flatMap((a) => [a.address, ...(a.send_as || []).map((x) => x.address)]).filter(Boolean).map((x) => x.toLowerCase()));
@@ -145,8 +146,15 @@ pictures blocked until "Show images"). Links open through Galaxia (galaxia.ui.li
   }
 
   // ---------------------------------------------------------------- the bar and the folders
+  // no account yet (Mail on Google, not signed in): only what can work -- the folders' button, settings, the sign-in
+  const none = () => !S.accounts.length;
+  function noAccount() {
+    if (S.setup && S.setup.provider === "sample") showSettings("accounts"); else showScreen(setupScreen);
+  }
   function drawBar() {
     const box = $("splits");
+    $("search-btn").hidden = none();
+    if (none()) { window.agKit.patch(box, []); $("ask-btn").hidden = true; return; }
     const kids = S.splits.map((s, i) => {
       const c = (cnt().splits || {})[s.id] || { total: 0, unread: 0 };
       const on = S.view === `split:${s.id}` && !S.screen;
@@ -170,7 +178,7 @@ pictures blocked until "Show images"). Links open through Galaxia (galaxia.ui.li
     const item = (v, name, ic, count, extra = {}) => el("button", {
       type: "button", class: "nav-item", "aria-current": String(S.view === v && !S.screen), onclick: () => { go(v); closeNarrow(); }, ...extra,
     }, ic, el("span", { class: "nm" }, name), el("span", { class: "n" }, count ? String(count) : ""));
-    const kids = [
+    const kids = none() ? [] : [
       el("div", { class: "nav-head" }, el("button", { type: "button", class: "compose-btn", onclick: () => openCompose({ mode: "new" }) }, icon("draft", 14), "Compose", el("kbd", {}, "C"))),
     ];
     if (many()) {      // All inboxes, then each account: its colour, its unread count; Ctrl+0..9
@@ -184,7 +192,7 @@ pictures blocked until "Show images"). Links open through Galaxia (galaxia.ui.li
         one("all", "All inboxes", icon("inbox"), Object.values(per).reduce((t, x) => t + (x.unread || 0), 0), 0),
         ...S.accounts.map((a, i) => one(a.key, shown(a), acctDot(a, 9), (per[a.key] || {}).unread, i + 1))));
     }
-    kids.push(...Object.entries(VIEWS).map(([v, [name, ic]]) => item(v, name, icon(ic), n[v])));
+    if (!none()) kids.push(...Object.entries(VIEWS).map(([v, [name, ic]]) => item(v, name, icon(ic), n[v])));
     const withLabels = S.accounts.filter((a) => (a.labels || []).length && (!scoped() || a.key === scoped()));
     if (withLabels.length) {
       kids.push(el("div", { class: "nav-sec" }, "Labels"));
@@ -372,6 +380,7 @@ pictures blocked until "Show images"). Links open through Galaxia (galaxia.ui.li
   // a list opened: drawn from what is kept first, then asked again
   let listAsk = 0;
   async function go(view, opts = {}) {
+    if (none()) { noAccount(); return; }
     if (S.compose && !S.compose.inline && opts.keepCompose !== true) { /* a new message stays open over the list */ }
     S.screen = null;
     $("screen").hidden = true;
@@ -459,7 +468,8 @@ pictures blocked until "Show images"). Links open through Galaxia (galaxia.ui.li
   async function openThread(id, opts = {}) {
     const ask = ++threadAsk;
     if (S.open !== id) pendingReply = null;
-    if (S.compose && S.compose.inline) closeCompose(true);
+    // a reply being written stays while its own thread is read again (the backend told of a change in it)
+    if (S.compose && S.compose.inline && S.open !== id) closeCompose(true);
     S.open = id; S.threadError = "";
     const again = !!opts.keep && S.open === id && S.thread && S.thread.thread.messages;   // (the same thread, read again)
     const known = S.rows.find((r) => r.id === id);
@@ -1050,6 +1060,7 @@ pictures blocked until "Show images"). Links open through Galaxia (galaxia.ui.li
   }
   let pendingReply = null;
   function openCompose(opts) {
+    if (none()) { noAccount(); return; }
     const mode = opts.mode || "new";
     // a reply asked for while its thread is still loading: opened once it has (its recipients and From come from it)
     if (mode !== "new" && S.open && !(S.thread && S.thread.thread.messages) && !opts.prefill) { pendingReply = opts; return; }
@@ -1179,6 +1190,8 @@ pictures blocked until "Show images"). Links open through Galaxia (galaxia.ui.li
         C[key].pop(); changed(); draw();
       } else if (e.key === "Escape" && sug) { e.preventDefault(); e.stopPropagation(); closeSug(); draw(); }
     });
+    // an address typed but not yet made a chip: one when the box is sent or saved (Send pressed straight from here)
+    C.flush.push(() => { if (input.isConnected && input.value.trim()) commit(personOf(input.value), false); });
     input.addEventListener("blur", () => setTimeout(() => {
       if (document.activeElement === input) return;
       if (input.value.trim()) commit(personOf(input.value), false);
@@ -1195,6 +1208,7 @@ pictures blocked until "Show images"). Links open through Galaxia (galaxia.ui.li
   function drawCompose() {
     const C = S.compose;
     if (!C) return;
+    C.flush = [];
     const n = C.node;
     const title = { new: "New message", reply: "Reply", reply_all: "Reply all", forward: "Forward" }[C.mode];
     const head = el("div", { class: "c-head" }, el("span", {}, C.agent_draft ? `${title} · draft by an agent` : title), el("span", { class: "grow" }),
@@ -1352,6 +1366,7 @@ pictures blocked until "Show images"). Links open through Galaxia (galaxia.ui.li
   }
   function gather(withSig = true) {
     const C = S.compose;
+    for (const f of C.flush || []) f();
     let html = C.editor.innerHTML, text = C.editor.innerText.replace(/\n{3,}/g, "\n\n").trim();
     const sig = sigOf(C);
     if (withSig && sig) {
@@ -1437,6 +1452,7 @@ pictures blocked until "Show images"). Links open through Galaxia (galaxia.ui.li
 
   // ---------------------------------------------------------------- search
   function startSearch(query = "") {
+    if (none()) { noAccount(); return; }
     closeThread(false);
     S.screen = null; $("screen").hidden = true;
     const bar = $("searchbar");
@@ -1547,6 +1563,7 @@ pictures blocked until "Show images"). Links open through Galaxia (galaxia.ui.li
 
   // ---------------------------------------------------------------- Ask AI
   function openAsk(question) {
+    if (none()) { noAccount(); return; }
     if (!(S.settings.ai || {}).ask) { toast("Ask AI is off in settings."); return; }
     const pane = $("askpane");
     pane.hidden = false;
@@ -1602,7 +1619,7 @@ pictures blocked until "Show images"). Links open through Galaxia (galaxia.ui.li
     box.replaceChildren(build());
     drawBar(); drawNav();
   }
-  function hideScreen() { S.screen = null; $("screen").hidden = true; $("list").hidden = false; drawBar(); drawNav(); drawList(); }
+  function hideScreen() { if (none()) return; S.screen = null; $("screen").hidden = true; $("list").hidden = false; drawBar(); drawNav(); drawList(); }
 
   const CONSOLE = "https://console.cloud.google.com";
   // the sign-in screen: Mail's first account (the OAuth client set up, step by step), another account (the client
@@ -1620,7 +1637,9 @@ pictures blocked until "Show images"). Links open through Galaxia (galaxia.ui.li
     drop.addEventListener("dragleave", () => drop.classList.remove("over"));
     drop.addEventListener("drop", async (e) => { e.preventDefault(); drop.classList.remove("over"); const f = e.dataTransfer.files[0]; if (f) area.value = await f.text(); });
     const signing = S.setup && S.setup.signing_in;
-    const btn = el("button", { type: "button", class: "btn primary", onclick: () => signIn(area.value, err) }, signing ? "Waiting for Google…" : "Sign in with Google");
+    // (while Google's page is open, the button stays: a tab closed by mistake is signed in again from here)
+    const btn = el("button", { type: "button", class: "btn primary", onclick: () => signIn(area.value, err) }, "Sign in with Google");
+    const waiting = el("span", { class: "okline", role: "status" }, signing ? "Waiting for Google: finish in the tab that opened." : "");
     const link = (href, text) => el("a", { href, onclick: (e) => { e.preventDefault(); openUrl(href); } }, text);
     const steps = el("ol", { class: "steps" },
       el("li", {}, el("div", {}, el("b", {}, "Make a Google Cloud project. "), link(`${CONSOLE}/projectcreate`, "New project"), el("div", { class: "s" }, "Any name works, such as “Mail in Galaxia”."))),
@@ -1640,18 +1659,18 @@ pictures blocked until "Show images"). Links open through Galaxia (galaxia.ui.li
       el("div", { style: "display:flex;align-items:center;gap:8px" }, S.accounts.length ? iconBtn("back", "Back (Esc)", () => showSettings("accounts")) : "", el("h2", {}, title)),
       el("p", { class: "lead" }, lead),
       re || adding ? "" : steps, re || adding ? (adding ? other : "") : drop, err,
-      el("div", { style: "display:flex;gap:8px;align-items:center" }, btn, kept ? el("span", { class: "d", style: "color:var(--muted);font-size:12px" }, `Client ${S.setup.client}`) : ""));
+      el("div", { style: "display:flex;gap:8px;align-items:center;flex-wrap:wrap" }, btn, kept ? el("span", { class: "d", style: "color:var(--muted);font-size:12px" }, `Client ${S.setup.client}`) : ""), waiting);
   }
+  // Google's consent page opened by the page, in a tab of its own (as every link of the panel's is: galaxia.ui.link);
+  // the backend's loopback listener takes Google's answer
   async function signIn(json, err) {
     err.textContent = "";
-    const tab = window.open("about:blank", "_blank");     // opened in the click itself, so it isn't blocked
     try {
       const got = await post("connect", { client_json: json || "" });
       S.setup = got.setup;
-      if (tab) tab.location.href = got.auth_url; else openUrl(got.auth_url);
-      showScreen(setupScreen);
+      openUrl(got.auth_url);
+      showScreen(() => setupScreen(S.screenAgain));
     } catch (e) {
-      if (tab) tab.close();
       err.textContent = why(e);
     }
   }
@@ -1666,6 +1685,7 @@ pictures blocked until "Show images"). Links open through Galaxia (galaxia.ui.li
       } catch (e) { toast(why(e)); }
       return;
     }
+    S.screenAgain = again || "";
     showScreen(() => setupScreen(again));
   }
 
@@ -1913,7 +1933,7 @@ pictures blocked until "Show images"). Links open through Galaxia (galaxia.ui.li
         const d = x.draft;
         if (d.status === "pending" || d.status === "sending") S.drafts.set(d.id, d); else S.drafts.delete(d.id);
         refreshThreadDrafts(); drawNav(); drawList();
-        if (d.status === "pending" && !S.compose && (!S.open || S.open !== d.thread)) toast(`${d.by_name || "An agent"} drafted “${d.subject || "a message"}”`, { action: "Open", run: () => (d.thread ? openThread(d.thread) : openCompose({ mode: "new", prefill: d, agentDraft: d.id })) });
+        if (d.status === "pending" && !S.compose && (!S.open || S.open !== d.thread)) toast(`${cap(d.by_name || "an agent")} drafted “${d.subject || "a message"}”`, { action: "Open", run: () => (d.thread ? openThread(d.thread) : openCompose({ mode: "new", prefill: d, agentDraft: d.id })) });
         break;
       }
       case "held": {

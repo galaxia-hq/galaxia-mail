@@ -9,6 +9,11 @@ JavaScript, HTML and CSS).
 
 ## What it does
 
+- **Several accounts:** any number of Gmail accounts, each signed in with the same OAuth client. "All inboxes" shows
+  them together, each thread with its account's colour; or one account at a time (`Ctrl+1`…`9`, `Ctrl+0` for All
+  inboxes). Each account syncs and reconnects on its own and has its own name, colour, signature and labels. Compose has
+  a From picker: a reply goes from the account (and the address) the mail came to, a new message from the account in
+  view or the default one.
 - **Split inbox:** Important, Other, News and Notifications, plus splits of your own (by sender, domain or a Gmail
   search). The AI sorts new mail into them; with AI sorting off, Gmail's categories decide. Folders and your Gmail
   labels are on the left.
@@ -29,7 +34,8 @@ JavaScript, HTML and CSS).
 
 ## Agents
 
-Any agent working with Mail gets `mail_read`, `mail_search`, `mail_draft` and `mail_label`. A draft waits in the panel
+Any agent working with Mail gets `mail_read`, `mail_search`, `mail_draft` and `mail_label`. They cover every account
+unless an agent names one (`account`, an address), and say which account each thread is in. A draft waits in the panel
 and in Gmail's Drafts until you send, edit or discard it, and the agent is told which. What an agent labels, archives
 or snoozes is shown in the panel, where you can undo it. When you open a thread, the agents are told, so "this email"
 means it. New mail can be told to them as it arrives (Settings: important only, all, or none).
@@ -46,8 +52,12 @@ panel walks you through it:
    its JSON.
 5. Paste the JSON into the panel (or drop the file) and click "Sign in with Google".
 
-Mail asks for `gmail.modify`, `gmail.compose` and `gmail.send`. The client and your refresh token are kept in the
-app's data folder (`credentials.json`, readable by you only). Disconnect deletes them. The same client works for the
+To add another account, open Settings → Accounts → Add an account and sign in with it (add it as a test user on the
+consent screen first, unless the app is published). The client is kept once; each account keeps its own sign-in.
+
+Mail asks for `gmail.modify`, `gmail.compose` and `gmail.send`. The client and each account's refresh token are kept
+in the app's data folder (`credentials.json`, readable by you only). Removing an account deletes its token and what Mail
+keeps of its mail; removing the last one deletes the file. The same client works for the
 Calendar app.
 
 ## Install
@@ -88,7 +98,10 @@ python -m galaxia.testing.lint_panels                                           
 corepack pnpm e2e                                                                     # its browser tests
 ```
 
-The Python tests run against a fake Google of their own (`tests/fake_google.py`): they never reach Google.
+The Python tests run against a fake Google of their own (`tests/fake_google.py`, any number of users): they never
+reach Google. The browser tests run two platforms: one on the sample mailboxes (two accounts), and one on Google with
+no account, for the sign-in screen (any Google page the browser would open there is answered by the test). Every control
+of the panel, where it is, what it does and which test covers it: `CONTROLS.md`.
 
 ## CI
 

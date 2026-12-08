@@ -246,7 +246,9 @@ test("Controls: every single key, the G moves, and Tab from a button moving focu
   await panel.locator("#search-btn").focus();
   await page.keyboard.press("Tab");
   await expect(head).toHaveText("Important");
-  await expect(panel.locator("#ask-btn")).toBeFocused();
+  // (WebKit, as Safari on macOS, moves Tab to text fields only unless Full Keyboard Access is on: there, Tab is the
+  // page's own and only the split staying put is checked)
+  if (!test.info().project.name.startsWith("webkit")) await expect(panel.locator("#ask-btn")).toBeFocused();
   // Enter on a focused button presses it (not the list's Enter)
   await panel.locator("#settings-btn").focus();
   await page.keyboard.press("Enter");
@@ -269,4 +271,20 @@ test("Controls: every single key, the G moves, and Tab from a button moving focu
   await expect(panel.locator("#askpane")).toBeHidden();
   expect((await appGet(panel, instance, "state")).counts.splits.important.total).toBeGreaterThan(0);
   void modKey;
+});
+
+test("Controls: narrow -- the folders over the list, closed by a click beside them or by picking one", async ({ page }) => {
+  await page.setViewportSize({ width: 800, height: 900 });
+  const { panel } = await opened(page);
+  const nav = panel.locator("#nav");
+  if (await nav.isVisible()) await panel.locator("#nav-btn").click();
+  await expect(nav).toBeHidden();
+  await panel.locator("#nav-btn").click();
+  await expect(nav).toBeVisible();
+  await panel.locator("#list .row").last().click({ position: { x: 30, y: 10 }, force: true });
+  await expect(nav).toBeHidden();
+  await panel.locator("#nav-btn").click();
+  await nav.locator(".nav-item", { hasText: /^Starred/ }).click();
+  await expect(nav).toBeHidden();
+  await expect(panel.locator(".list-head h2")).toHaveText("Starred");
 });

@@ -3,6 +3,9 @@
 // Playwright helpers linked in at e2e/galaxia (`e2e_path --link`). GALAXIA_PYTHON: the Python Galaxia is installed in
 // (default python3); GALAXIA_E2E_PORT: the platform's port. The mail is the sample mailbox (GALAXIA_MAIL_PROVIDER), and
 // the app's own agent is held (GALAXIA_MAIL_AGENT): the tests answer its asks with its tools, as the agent would.
+// A second platform, at the next port, runs Mail on Google with no account signed in, for its sign-in screen
+// (setup.spec.ts, the "-setup" projects): nothing there reaches Google (the client the test pastes names made-up
+// addresses).
 import { defineConfig, devices } from "@playwright/test";
 import { execFileSync } from "node:child_process";
 
@@ -21,23 +24,46 @@ const USE = {
   trace: "retain-on-failure" as const,
 };
 
+const SETUP = { ...USE, baseURL: `http://127.0.0.1:${PORT + 1}` };
+const sample = { testIgnore: /setup\.spec\.ts/ };
+const setup = { testMatch: /setup\.spec\.ts/ };
+
 export default defineConfig({
   testDir: "e2e",
   workers: 1, // one platform, one home
   projects: [
     {
       name: "chromium",
+      ...sample,
       use: { ...devices["Desktop Chrome"], ...USE, channel: process.env.PW_CHANNEL || undefined },
     },
-    { name: "firefox", use: { ...devices["Desktop Firefox"], ...USE } },
-    { name: "webkit", use: { ...devices["Desktop Safari"], ...USE } },
+    { name: "firefox", ...sample, use: { ...devices["Desktop Firefox"], ...USE } },
+    { name: "webkit", ...sample, use: { ...devices["Desktop Safari"], ...USE } },
+    {
+      name: "chromium-setup",
+      ...setup,
+      use: { ...devices["Desktop Chrome"], ...SETUP, channel: process.env.PW_CHANNEL || undefined },
+    },
+    { name: "firefox-setup", ...setup, use: { ...devices["Desktop Firefox"], ...SETUP } },
+    { name: "webkit-setup", ...setup, use: { ...devices["Desktop Safari"], ...SETUP } },
   ],
-  webServer: {
-    command: `${PYTHON} -m galaxia.testing.serve --app . --port ${PORT}`,
-    url: `http://127.0.0.1:${PORT}/api/home`,
-    reuseExistingServer: false,
-    timeout: 120_000,
-    stdout: "ignore",
-    stderr: "pipe",
-  },
+  webServer: [
+    {
+      command: `${PYTHON} -m galaxia.testing.serve --app . --port ${PORT}`,
+      url: `http://127.0.0.1:${PORT}/api/home`,
+      reuseExistingServer: false,
+      timeout: 120_000,
+      stdout: "ignore",
+      stderr: "pipe",
+    },
+    {
+      command: `${PYTHON} -m galaxia.testing.serve --app . --port ${PORT + 1}`,
+      url: `http://127.0.0.1:${PORT + 1}/api/home`,
+      env: { ...(process.env as Record<string, string>), GALAXIA_MAIL_PROVIDER: "google" },
+      reuseExistingServer: false,
+      timeout: 120_000,
+      stdout: "ignore",
+      stderr: "pipe",
+    },
+  ],
 });

@@ -435,6 +435,8 @@ a { color: var(--md-link); }
 /* -- narrow: the folders over the list, the sender's panel and Ask AI over the thread */
 @media (max-width: 760px) {
   .nav { position: absolute; left: 0; top: 0; bottom: 0; z-index: 30; box-shadow: var(--shadow); }
+  .mx:not(.nav-closed) .main::after { content: ""; position: absolute; inset: 0; z-index: 25;
+    background: color-mix(in srgb, var(--page) 45%, transparent); }
   .row { grid-template-columns: 18px 1fr auto; grid-template-rows: auto auto; height: auto; padding: 9px 14px 9px 10px; row-gap: 2px; }
   .row .lead { grid-row: 1 / span 2; }
   .row .who { grid-column: 2; }
