@@ -54,6 +54,7 @@ from galaxia_mail.clean import clean
 from galaxia_mail.providers import AuthExpired, HistoryGone, Offline, ProviderError, chosen
 from galaxia_mail.providers.base import NotFoundError
 from galaxia_mail.store import Store, shown_messages
+from galaxia_mail.quoting import QUOTED, automated, for_agent, quoted
 
 STREAM = "Mail"
 AGENT_NAME = "Mail"
@@ -69,6 +70,10 @@ TRIAGE_FIRST = 8.0
 TRIAGE_EVERY = 180.0
 TRIAGE_MOST = 25
 TRIAGE_STALE = 900.0
+TRIAGE_CHARS = 900             # characters of each of a thread's last 3 messages sent to be sorted (mail from people)
+TRIAGE_BULK = 300              # ... of the newest only, for automated mail
+VOICE_MOST, VOICE_CHARS = 3, (40, 900)   # the user's own messages shown as how they write: how many, how long
+WRITE_CHARS = 1500             # characters of each message quoted to Write with AI and a follow-up
 SEND_RETRY, SEND_TRIES = 60.0, 30
 FIRST_FILL = 100
 NOTIFY_FRESH = 1800.0          # seconds: mail older than this when the AI marks it important isn't notified
@@ -357,6 +362,7 @@ class Mail:
         self._queue: List[str] = []                       # threads to sort, oldest ask first
         self._triaging: Dict[str, float] = {}             # threads in the batch out with the agent -> when asked
         self._triage_tries: Dict[str, int] = {}           # how often each was asked (an unanswered batch: once more)
+        self._triage_upto: Dict[str, str] = {}            # each thread asked: the newest message the agent was shown
         self._triage_at = 0.0
         self._started_at = time.time()
         self._outbox: List[list] = []                     # messages to the agent its terminal couldn't take
@@ -1652,7 +1658,7 @@ class Mail:
             return
         frm = m.get("from") or {}
         snippet = " ".join((m.get("text") or m.get("snippet") or "").split())[:300]
-        text = f"New mail{self._to_account(t)} from {mime.said(frm)}: \"{m.get('subject') or '(no subject)'}\" -- " \
+        text = f"New mail{self._to_account(t)} from {_who(frm)}: \"{m.get('subject') or '(no subject)'}\" -- " \
                f"{snippet}  [thread {t['id']}]"
         mine = self._agent_channel()
         for here in self.instances():
@@ -2137,14 +2143,23 @@ class Mail:
         pass
 
     def _queue_untriaged(self) -> None:
+        """The inbox's newest threads not sorted up to their newest message, queued -- not one already queued or out
+        with the agent (an account's first sync while a batch is out queued that batch again: sorted twice)."""
         if not any(self._settings()["ai"].get(f) for f in ("summaries", "labels", "replies")):
             return
         ais = self.store.ais()
         for t in self.store.threads_with("INBOX", without=("SPAM", "TRASH"), most=TRIAGE_MOST):
-            msgs = shown_messages(t)
-            upto = msgs[-1]["id"] if msgs else ""
-            if (ais.get(t["id"]) or {}).get("upto") != upto and t["id"] not in self._queue:
+            if t["id"] in self._queue or t["id"] in self._triaging:
+                continue
+            if not self._sorted(t, ais):
                 self._queue.append(t["id"])
+
+    def _sorted(self, t: dict, ais: Optional[Dict[str, dict]] = None) -> bool:
+        """Whether the AI has sorted `t` up to its newest message."""
+        msgs = shown_messages(t)
+        upto = msgs[-1]["id"] if msgs else ""
+        got = (ais.get(t["id"]) if ais is not None else self.store.ai(t["id"])) or {}
+        return bool(upto) and got.get("upto") == upto
 
     def _triage_due(self, now: float) -> None:
         settings = self._settings()
@@ -2163,11 +2178,12 @@ class Mail:
         if not self._triage_at and now - self._started_at < self.triage_first:
             return
         batch = []
+        ais = self.store.ais()
         while self._queue and len(batch) < TRIAGE_MOST:
             tid = self._queue.pop(0)
             t = self.store.thread(tid)
-            if t is not None and "INBOX" in _labels(t):
-                batch.append(t)
+            if t is not None and "INBOX" in _labels(t) and not self._sorted(t, ais):
+                batch.append(t)                           # (one sorted since it was queued isn't asked again)
         if not batch:
             return
         text = self._triage_message(batch)
@@ -2176,6 +2192,8 @@ class Mail:
             self._triaging = {t["id"]: now for t in batch}
             for t in batch:
                 self._triage_tries[t["id"]] = self._triage_tries.get(t["id"], 0) + 1
+                msgs = shown_messages(t)
+                self._triage_upto[t["id"]] = msgs[-1]["id"] if msgs else ""
             self.tell_panels({"kind": "triaging", "threads": list(self._triaging)})
         else:
             self._queue = [t["id"] for t in batch] + self._queue
@@ -2207,17 +2225,17 @@ class Mail:
         if "replies" in want:
             parts.append("- replies: for a thread that needs a reply, 2 or 3 short replies in the user's voice (each "
                          "under 140 characters, ready to send, different in intent: yes / no / later). Otherwise none.")
-        parts += ["", "The threads (newest message last; quoted text left out):", ""]
+        parts += ["", "The threads (newest message last; quoted text left out, links cut to their address; automated "
+                  "mail only its newest message, shortened). " + QUOTED, ""]
         mine = self._mine()
         for t in batch:
             msgs = shown_messages(t)
             acct = f" (account {self._me(t.get('account') or '')})" if self.many() else ""
-            parts.append(f"### thread {t['id']}{acct}: {msgs[0].get('subject') if msgs else ''}")
-            for m in msgs[-3:]:
-                frm = m.get("from") or {}
-                who = "the user" if frm.get("address", "").lower() in mine else mime.said(frm)
-                body = _unquoted(m.get("text") or "")[:900]
-                parts.append(f"From {who}, {_when(m.get('date'))}:\n{body}")
+            bulk = automated(t, mine)
+            parts.append(f"### thread {t['id']}{acct}: {_line(msgs[0].get('subject') if msgs else '')}" +
+                         ("  [automated]" if bulk else ""))
+            for m in msgs[-1:] if bulk else msgs[-3:]:
+                parts.append(self._quote(m, TRIAGE_BULK if bulk else TRIAGE_CHARS, mine, bulk))
             parts.append("")
         parts.append("Then call mail_triage once, with every thread above: its id and " + ", ".join(want) +
                      ". Don't read or change anything else. Then say in a sentence how many you sorted.")
@@ -2245,9 +2263,14 @@ class Mail:
             replies = [" ".join(str(r).split())[:300] for r in it.get("replies") or [] if str(r).strip()][:3]
             msgs = shown_messages(t)
             was = self.store.ai(tid) or {}
+            last = msgs[-1]["id"] if msgs else ""
+            asked = self._triage_upto.pop(tid, "")
+            upto = asked if asked and any(m["id"] == asked for m in msgs) else last
             self.store.put_ai(tid, split=split or None, marks=marks, summary=summary or None, replies=replies,
-                              upto=msgs[-1]["id"] if msgs else "")
+                              upto=upto)                  # (mail newer than what it was shown: still to sort)
             self._triaging.pop(tid, None)
+            if upto == last and tid in self._queue:
+                self._queue.remove(tid)                   # (sorted: not asked again)
             done.append(tid)
             if settings["ai"].get("labels") and split == "important" and was.get("split") != "important" and msgs:
                 last = msgs[-1]
@@ -2263,20 +2286,54 @@ class Mail:
         return f"Sorted {len(done)} thread{'s' if len(done) != 1 else ''}." + \
             (f" Not found: {', '.join(unknown)}." if unknown else "")
 
-    def _voice(self, key: str = "") -> str:
+    def _quote(self, m: dict, most: int, mine: Optional[set] = None, bulk: bool = False) -> str:
+        """One message as a prompt quotes it: who and when, then its own words (for_agent: no quoted reply, links
+        cut to their address, no invisible characters, signature or menus; at most `most` characters) between <email>
+        and </email>. `bulk`: automated mail, its boilerplate out too."""
+        mine = self._mine() if mine is None else mine
+        frm = m.get("from") or {}
+        who = "the user" if frm.get("address", "").lower() in mine else _who(frm)
+        body = for_agent(_unquoted(m.get("text") or ""), most, bulk=bulk)
+        return f"From {who}, {_when(m.get('date'))}:\n" + quoted(body)
+
+    def _voice(self, key: str = "", skip: str = "", to: Iterable[str] = ()) -> str:
         """A few of the user's own messages (from account `key`, if it has some), for the agent to write as they
-        do."""
-        mine, out = self._mine(), []
-        threads = self.store.threads_with("SENT", most=20, account=key or None) if key else []
-        for t in threads or self.store.threads_with("SENT", most=20):
-            for m in shown_messages(t):
-                if (m.get("from") or {}).get("address", "").lower() in mine:
-                    body = _unquoted(m.get("text") or "").strip()
-                    if 40 < len(body) < 900:
-                        out.append(body)
-            if len(out) >= 3:
+        do: at most VOICE_MOST, each VOICE_CHARS long, those to the same people (`to`) first -- never one of thread
+        `skip`, the one being answered, which the agent is shown already."""
+        mine = self._mine()
+        want = {str(a).lower() for a in to} - mine
+        threads = self.store.threads_with("SENT", most=40, account=key or None) if key else []
+        same: List[str] = []
+        other: List[str] = []
+        for t in threads or self.store.threads_with("SENT", most=40):
+            if skip and t["id"] == skip:
+                continue
+            for m in reversed(shown_messages(t)):
+                if (m.get("from") or {}).get("address", "").lower() not in mine:
+                    continue
+                body = for_agent(_unquoted(m.get("text") or ""), menus=False)
+                if not VOICE_CHARS[0] < len(body) < VOICE_CHARS[1] or body in same or body in other:
+                    continue
+                them = {p.get("address", "").lower() for p in (m.get("to") or []) + (m.get("cc") or [])}
+                (same if want and want & them else other).append(body)
+            if len(same) >= VOICE_MOST:
                 break
-        return "\n---\n".join(out[:3])
+        return "\n".join(quoted(b) for b in (same + other)[:VOICE_MOST])
+
+    def _own_name(self, a: Account, address: str) -> str:
+        """The user's own name on their mail from `address` (one of account `a`'s): its send-as display name, else
+        the name on their sent mail from it, else the account's (Google's) -- never the label they gave the account."""
+        address = (address or "").lower()
+        got = next((x.get("name") for x in a.send_as if (x.get("address") or "").lower() == address and x.get("name")),
+                   "")
+        if got:
+            return got
+        for t in self.store.threads_with("SENT", most=20, account=a.key):
+            for m in shown_messages(t):
+                frm = m.get("from") or {}
+                if (frm.get("address") or "").lower() == address and frm.get("name"):
+                    return frm["name"]
+        return self.meta(a.key).get("name") or ""
 
     def ask_write(self, instance: Optional[Instance], ask: dict) -> dict:
         if not self._settings()["ai"].get("write"):
@@ -2302,20 +2359,20 @@ class Mail:
         what = instruction or change
         try:
             a, sender = self._sender(compose)
-            frm = f", from their address {sender['address']}" if self.many() or len(a.send_as) > 1 else ""
-            key = a.key
+            key, address = a.key, sender["address"]
+            name = self._own_name(a, address)
+            user = f"The user is {name}, writing from {address}." if name else f"The user writes from {address}."
         except GalaxiaError:
-            frm, key = "", ""
-        parts = [f"(Mail · write: {what[:80]})", "",
-                 f"Write an email for the user ({self.account.get('name') or self._me()}{frm}), in their voice."]
+            key, user = "", ""
+        parts = [f"(Mail · write: {what[:80]})", "", f"Write an email in the user's voice. {user}".rstrip()]
         tid = str(compose.get("thread") or "")
         t = self.store.thread(tid) if tid else None
+        mine = self._mine()
         if t is not None:
-            parts += ["", "It answers this thread (newest last):"]
+            parts += ["", "It answers this thread (newest last). " + QUOTED]
             for m in shown_messages(t)[-4:]:
-                parts.append(f"From {mime.said(m.get('from') or {})}, {_when(m.get('date'))}:\n"
-                             f"{_unquoted(m.get('text') or '')[:1500]}")
-        to = ", ".join(mime.said(p) for p in mime.addresses(compose.get("to")))
+                parts.append(self._quote(m, WRITE_CHARS, mine))
+        to = ", ".join(_who(p) for p in mime.addresses(compose.get("to")))
         if to:
             parts.append(f"\nTo: {to}")
         if compose.get("subject"):
@@ -2331,9 +2388,13 @@ class Mail:
             parts += ["", f"What the user wants to say: {instruction}"]
             if draft:
                 parts += ["What they've written so far (keep what fits):", draft]
-        voice = self._voice(key)
+        them = [p["address"] for p in mime.addresses(compose.get("to")) + mime.addresses(compose.get("cc"))]
+        if not them and t is not None:
+            them = [(m.get("from") or {}).get("address", "") for m in shown_messages(t)]
+        voice = self._voice(key, skip=tid, to=them)
         if voice:
-            parts += ["", "How the user writes (a few of their sent messages):", voice]
+            parts += [""] + ([] if t is not None else [QUOTED]) + \
+                ["How the user writes (a few of their sent messages):", voice]
         parts += ["", f"Call mail_write once with request \"{rid}\" and the email's body as `text` (plain text, with "
                   "a greeting and sign-off as the user would, no subject line, no signature block: Mail adds it). "
                   "Don't send or draft anything else. Then say \"Written.\""]
@@ -2392,14 +2453,16 @@ class Mail:
             return
         msgs = shown_messages(t)
         last = msgs[-1] if msgs else {}
-        subject = (msgs[0].get("subject") if msgs else "") or "(no subject)"
+        subject = _line((msgs[0].get("subject") if msgs else "") or "(no subject)")
         acct = f" (their account {self._me(t.get('account') or '')})" if self.many() else ""
-        text = (f"(Mail · follow-up: {subject[:80]})\n\nThe user wrote in thread {tid}{acct} and no one has replied in "
-                f"{_days(r['days'])}. Their last message, to {', '.join(mime.said(p) for p in last.get('to') or [])}:"
-                f"\n{_unquoted(last.get('text') or '')[:1500]}\n\nDraft a short, friendly follow-up in the user's "
-                f"voice with mail_draft (kind \"reply\", thread \"{tid}\"). It waits for the user to send. Don't send "
-                "or change anything else.")
-        voice = self._voice(t.get("account") or "")
+        to = last.get("to") or []
+        text = (f"(Mail · follow-up: {subject[:80]})\n\nThe user wrote in thread {tid}{acct} and no one has replied "
+                f"in {_days(r['days'])}. {QUOTED}\n\nTheir last message, to "
+                f"{', '.join(_who(p) for p in to)}:\n"
+                f"{quoted(for_agent(_unquoted(last.get('text') or ''), WRITE_CHARS, menus=False))}\n\n"
+                f"Draft a short, friendly follow-up in the user's voice with mail_draft (kind \"reply\", thread "
+                f"\"{tid}\"). It waits for the user to send. Don't send or change anything else.")
+        voice = self._voice(t.get("account") or "", skip=tid, to=[p.get("address", "") for p in to])
         if voice:
             text += "\n\nHow the user writes (a few of their sent messages):\n" + voice
         self._tell_agent(text, {"kind": "followup", "fields": {"subject": subject[:80]}}, key=f"followup:{tid}")
@@ -2860,6 +2923,7 @@ class Mail:
                     t.cancel()
                 self._send_timers.clear()
                 self._queue, self._triaging, self._triage_at = [], {}, 0.0
+                self._triage_upto = {}
                 for a in self.accounts.values():
                     if a.provider is not None:
                         if hasattr(a.provider, "forget"):
@@ -2896,20 +2960,46 @@ def _last(t: dict) -> float:
     return max((m.get("date") or 0 for m in shown_messages(t) or t.get("messages") or []), default=0)
 
 
+ATTRIBUTION = re.compile(r"(?i)^(?:on\b.{4,300}\bwrote|le\b.{4,300}\ba écrit|am\b.{4,300}\bschrieb|"
+                         r"el\b.{4,300}\bescribió)\s*:$")
+
+
 def _unquoted(text: str) -> str:
-    """A message's own words: quoted lines (> ...) and the "On ... wrote:" before them left out."""
-    lines = (text or "").splitlines()
-    out = []
-    for i, ln in enumerate(lines):
+    """A message's own words: quoted lines (> ...) and the "On ... wrote:" before them left out -- on one line, or
+    wrapped over two or three ("On Tue, Dec 1, 2026 at 10:02 AM Name <" / "name@example.com> wrote:")."""
+    out: List[str] = []
+    for ln in (text or "").splitlines():
         if ln.lstrip().startswith(">"):
-            continue
-        if re.match(r"^On .{4,200}wrote:\s*$", ln.strip()) and any(x.lstrip().startswith(">") for x in lines[i + 1:i + 3]):
-            continue
-        if ln.strip() == "---------- Forwarded message ---------":
-            out.append(ln)
+            _drop_attribution(out)
             continue
         out.append(ln)
     return re.sub(r"\n{3,}", "\n\n", "\n".join(out)).strip()
+
+
+def _drop_attribution(out: List[str]) -> None:
+    """The "On <when>, <who> wrote:" that `out` ends with (blank lines after it aside), taken out: quoted text
+    follows it."""
+    end = len(out)
+    while end and not out[end - 1].strip():
+        end -= 1
+    for n in (1, 2, 3):
+        if end - n < 0:
+            return
+        if ATTRIBUTION.match(" ".join(x.strip() for x in out[end - n:end])):
+            del out[end - n:]
+            return
+
+
+def _line(text: str) -> str:
+    """Text for one line of a prompt (a subject, a name): its whitespace, newlines too, made single spaces."""
+    return " ".join(str(text or "").split())
+
+
+def _who(p: Dict[str, str]) -> str:
+    """A person for a prompt: "Tomás Rivera <tomas@example.com>" (mime.said is a header's: a name that isn't ASCII
+    comes out encoded there, "=?utf-8?q?Tom=C3=A1s...")."""
+    name, address = _line((p or {}).get("name")), (p or {}).get("address") or ""
+    return f"{name} <{address}>" if name else address
 
 
 def _when(ts) -> str:
