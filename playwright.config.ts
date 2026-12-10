@@ -3,6 +3,9 @@
 // Playwright helpers linked in at e2e/galaxia (`e2e_path --link`). GALAXIA_PYTHON: the Python Galaxia is installed in
 // (default python3); GALAXIA_E2E_PORT: the platform's port. The mail is the sample mailbox (GALAXIA_MAIL_PROVIDER), and
 // the app's own agent is held (GALAXIA_MAIL_AGENT): the tests answer its asks with its tools, as the agent would.
+// Its ports, by default 27941 and the next, are below the ports a system hands out itself (Linux's 32768-60999, macOS's
+// and Windows' 49152-65535): there a port the platform asks for its apps, or a connection's own, could take them first
+// (CI, 2026-12-10: the second platform's 47942 in use, on Linux).
 // A second platform, at the next port, runs Mail on Google with no account signed in, for its sign-in screen
 // (setup.spec.ts, the "-setup" projects): nothing there reaches Google (the clients the tests use name made-up
 // addresses). Its home and the folder it reads as the user's Downloads are made here, once, and named to the tests in
@@ -14,7 +17,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 const PYTHON = process.env.GALAXIA_PYTHON || "python3";
-const PORT = Number(process.env.GALAXIA_E2E_PORT || 47941);
+const PORT = Number(process.env.GALAXIA_E2E_PORT || 27941);
 process.env.GALAXIA_MAIL_PROVIDER = "sample"; // (its process's: never a real Google account)
 process.env.GALAXIA_MAIL_AGENT = "hold";
 delete process.env.GALAXIA_MAIL_GOOGLE_API;
