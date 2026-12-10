@@ -11,7 +11,6 @@ or the open thread, the sender beside it; calm, roomy, keyboard-first. */
   --mono: ui-monospace, SFMono-Regular, Menlo, monospace;
   --radius: 8px;
   --shadow: 0 10px 30px rgba(20, 20, 18, .13), 0 1px 3px rgba(20, 20, 18, .08);
-  --paper: #ffffff;
   color-scheme: light dark;
 }
 :root[data-ag-theme="dark"] { --shadow: 0 12px 34px rgba(0, 0, 0, .5), 0 1px 3px rgba(0, 0, 0, .4); }
@@ -206,8 +205,7 @@ a { color: var(--md-link); }
 .fold-btn { display: inline-grid; place-items: center; height: 16px; padding: 0 6px; border-radius: 8px; background: var(--wash);
   color: var(--ink-2); font-size: 12px; letter-spacing: 1px; margin-top: 6px; }
 .fold-btn:hover { background: var(--ring); }
-.mailframe { width: 100%; border: 0; display: block; background: var(--paper); border-radius: 8px; min-height: 60px; }
-:root[data-ag-theme="dark"] .mailframe { box-shadow: 0 0 0 1px var(--ring); }
+.mailframe { width: 100%; border: 0; display: block; background: transparent; min-height: 20px; }   /* (on the panel's background: panel.js's adapt) */
 .imgs-note { display: flex; align-items: center; gap: 10px; font-size: 12px; color: var(--ink-2); padding: 6px 10px;
   border-radius: 7px; background: var(--wash); margin-bottom: 8px; }
 .imgs-note button { color: var(--accent); font-size: 12px; }

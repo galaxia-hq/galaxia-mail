@@ -3,7 +3,7 @@ whole inbox), the folders beside (and, with two accounts or more, "All inboxes" 
 inbox's, Spam's and each label's unread as Gmail counts them), the list or the open thread, the sender beside that;
 keyboard-first, with a command palette (⌘K). AI is shown with Galaxia's own mark (galaxia.svg). What a message says is drawn as DOM nodes
 from its text, never as HTML; a message's HTML is drawn in a sandboxed frame (srcdoc, no scripts, a strict CSP, remote
-pictures blocked until "Show images"). Links open through Galaxia (galaxia.ui.link). It reaches its backend
+pictures blocked until "Show images") on the panel's own background, its colours made to fit the theme (adapt). Links open through Galaxia (galaxia.ui.link). It reaches its backend
 (galaxia_mail/backend.py) with galaxia.request, and is told what changed with galaxia.ui.onMessage. */
 (async function () {
   "use strict";
@@ -105,6 +105,7 @@ pictures blocked until "Show images"). Links open through Galaxia (galaxia.ui.li
     open: null, thread: null, threadError: "", folded: new Set(), shownQuotes: new Set(), shownImages: new Set(),
     triaging: new Set(), asks: [], compose: null, search: "", searches: [],
     navOpen: keep.get("nav", window.innerWidth > 900), screen: null, undos: [], mode: "whole", attached: [],
+    reveal: false, frameH: new Map(), imagesFrom: new Set(),
   };
   const isSplit = (v) => v.startsWith("split:");
   // ---------------------------------------------------------------- accounts: all together ("all"), or one (its key)
@@ -324,6 +325,24 @@ pictures blocked until "Show images"). Links open through Galaxia (galaxia.ui.li
       return old;
     });
   }
+  // a box's children made `fresh`, each child the same as one of them -- its data-key, else its markup -- kept, and none
+  // moved that need not be: an email's frame taken out and put back is loaded again (drawn small, then grown: what is
+  // below it jumps), a field taken out loses the user's focus
+  function keepKids(box, fresh) {
+    const id = (n) => (n.nodeType !== 1 ? `t:${n.textContent}` : n.dataset.key ? `k:${n.dataset.key}` : n.outerHTML);
+    const had = new Map();
+    for (const n of box.childNodes) had.set(id(n), [...(had.get(id(n)) || []), n]);
+    placeKids(box, fresh.map((n) => { const same = had.get(id(n)); return (same && same.shift()) || n; }));
+  }
+  function placeKids(box, out) {     // (the ones gone taken out first: what stays, in its order, is never moved)
+    const keep = new Set(out);
+    for (const n of [...box.childNodes]) if (!keep.has(n)) n.remove();
+    let at = box.firstChild;
+    for (const n of out) {
+      if (n === at) at = at.nextSibling;
+      else box.insertBefore(n, at);
+    }
+  }
   function sameNode(a, b) {          // (the same tag and attributes, or the same text: its children aside)
     if (a.nodeType !== b.nodeType || a.nodeName !== b.nodeName) return false;
     if (a.nodeType !== 1) return a.nodeValue === b.nodeValue;
@@ -373,6 +392,10 @@ pictures blocked until "Show images"). Links open through Galaxia (galaxia.ui.li
       el("span", { class: "grow" }), S.picked.size ? selBar() : "");
     if (S.view === "scheduled") { drawScheduled(box, head); return; }
     if (S.loading && !S.rows.length) { window.agKit.patch(box, [head, ...placeholders()]); return; }
+    // the cursor's row scrolled to only when the user moved it (a key, a view opened, a thread left): a list drawn again
+    // as the backend tells a change (a sync, new mail, the AI's sorting) stays where the user scrolled it
+    const reveal = S.reveal;
+    S.reveal = false;
     if (S.listError && !S.rows.length) { window.agKit.patch(box, [head, el("div", { class: "empty" }, S.listError)]); return; }
     const extra = [];
     if (S.view === "drafts") {
@@ -390,7 +413,7 @@ pictures blocked until "Show images"). Links open through Galaxia (galaxia.ui.li
         el("button", { type: "button", class: "btn quiet", disabled: !!S.paging, onclick: () => more() }, S.paging ? "Loading…" : `Show ${num(Math.min(PAGE, n))} more`)));
     }
     window.agKit.patch(box, keepRows(box, kids));
-    const c = $(`row-${S.rows[S.cur] && S.rows[S.cur].id}`);
+    const c = reveal && $(`row-${S.rows[S.cur] && S.rows[S.cur].id}`);
     if (c) c.scrollIntoView({ block: "nearest" });
   }
   // the list's head: how many conversations it has (Gmail's own numbers, or the splits' over the whole inbox), and how
@@ -469,7 +492,8 @@ pictures blocked until "Show images"). Links open through Galaxia (galaxia.ui.li
     $("screen").hidden = true;
     closeThread(false);
     $("list").hidden = false;              // (from a screen -- settings, sign-in -- the list shown again)
-    if (view !== S.view) { S.picked.clear(); S.cur = 0; S.rows = []; }
+    if (view !== S.view) { S.picked.clear(); S.cur = 0; S.rows = []; $("list").scrollTop = 0; }
+    S.reveal = true;
     S.most = PAGE; S.more = false; S.behind = 0; S.paging = false;
     S.view = view;
     if (!view.startsWith("search:")) keep.set("view", view);
@@ -617,7 +641,7 @@ pictures blocked until "Show images"). Links open through Galaxia (galaxia.ui.li
     pendingReply = null;
     if (!S.open) return;
     if (S.compose && S.compose.inline) closeCompose(true);
-    S.open = null; S.thread = null;
+    S.open = null; S.thread = null; S.reveal = true;     // (back in the list: on the thread's row)
     $("thread").hidden = true; $("side").hidden = true; $("list").hidden = false;
     $("searchbar").hidden = !S.view.startsWith("search:");
     if (redraw) { drawList(); reportView(); }
@@ -658,6 +682,7 @@ pictures blocked until "Show images"). Links open through Galaxia (galaxia.ui.li
       return;
     }
     const k = focusKey(box);
+    TH = frameTheme();
     const t = S.thread.thread;
     const acts = el("div", { class: "t-actions" },
       t.trash ? tBtn("undo", "Restore (#)", () => act("untrash", [t.id])) : t.spam ? tBtn("inbox", "Not spam (!)", () => act("not_spam", [t.id]))
@@ -682,8 +707,10 @@ pictures blocked until "Show images"). Links open through Galaxia (galaxia.ui.li
     let reply = null;
     if (!msgs) main.push(...placeholders().slice(0, 3));
     else {
-      const list = el("div", { class: "msgs" });
-      msgs.forEach((m, i) => list.append(msgEl(m, i === msgs.length - 1)));
+      // the messages drawn before kept where they are when they are the same (msgKey): only a new or changed one drawn
+      const list = box.querySelector(":scope > .t-body.live > .t-main > .msgs") || el("div", { class: "msgs", "data-key": "msgs" });
+      const had = new Map([...list.children].map((n) => [n.dataset.key, n]));
+      placeKids(list, msgs.map((m, i) => { const last = i === msgs.length - 1, mk = msgKey(m, last); return had.get(mk) || msgEl(m, last, mk); }));
       main.push(list);
       for (const d of S.thread.drafts || []) main.push(agentDraftCard(d));
       if (aiOn.replies && (ai.replies || []).length && !(S.thread.drafts || []).length && !(S.compose && S.compose.inline)) {
@@ -700,7 +727,7 @@ pictures blocked until "Show images"). Links open through Galaxia (galaxia.ui.li
       body = el("div", { class: "t-body live" }, el("div", { class: "t-main" }), el("div", { class: "t-reply" }));
       box.replaceChildren(head, body);
     } else box.querySelector(":scope > .t-head").replaceWith(head);
-    body.querySelector(".t-main").replaceChildren(...main);
+    keepKids(body.querySelector(".t-main"), main);
     const slot = body.querySelector(".t-reply");
     if (!reply) slot.replaceChildren();
     else if (slot.firstChild !== reply || slot.childNodes.length !== 1) slot.replaceChildren(reply);
@@ -718,7 +745,23 @@ pictures blocked until "Show images"). Links open through Galaxia (galaxia.ui.li
     return them[them.length - 1] || (msgs || [])[msgs.length - 1] || {};
   }
 
-  function msgEl(m, last) {
+  // what a message is drawn from: drawn again with the same, it is kept as it is -- its email's frame never loaded again,
+  // so a thread read again (a sync; the reply being written, saved to Drafts, changes the thread) never moves under the user.
+  // A kept message's controls act by its id (S.shownImages, S.imagesFrom, S.folded ...), never on the message object they
+  // were drawn from: a thread read again brings new ones
+  function msgKey(m, last) {
+    const folded = S.folded.has(m.id) && !last;
+    return hash(JSON.stringify([m.id, folded, last, S.shownQuotes.has(m.id), imagesShown(m), (TH || frameTheme()).key, !!m.mine, m.from || null,
+      m.to || [], m.cc || [], W.fullTime(m.date), (m.attachments || []).map((a) => [a.id || a.cid || "", a.name || "", !!a.inline]),
+      m.remote_images ? 1 : 0, m.html || "", m.text || ""]));
+  }
+  function hash(s) {                  // (FNV-1a, 32 bits)
+    let h = 0x811c9dc5;
+    for (let i = 0; i < s.length; i++) { h ^= s.charCodeAt(i); h = Math.imul(h, 0x01000193); }
+    return (h >>> 0).toString(36);
+  }
+  const imagesShown = (m) => !!(m.images_ok || S.shownImages.has(m.id) || S.imagesFrom.has(((m.from || {}).address || "").toLowerCase()) || S.settings.images === "always");
+  function msgEl(m, last, key) {
     const folded = S.folded.has(m.id) && !last;
     const to = [...(m.to || []), ...(m.cc || [])].map((p) => (isMe(p) ? "me" : nameOf(p))).join(", ");
     const fold = () => { if (S.folded.has(m.id)) S.folded.delete(m.id); else if (!last) S.folded.add(m.id); drawThread(); const h = document.querySelector(`[data-mid="${CSS.escape(m.id)}"] .msg-head`); if (h) h.focus({ preventScroll: true }); };
@@ -730,7 +773,7 @@ pictures blocked until "Show images"). Links open through Galaxia (galaxia.ui.li
       folded ? el("span", { class: "snip" }, (m.text || "").replace(/\s+/g, " ").slice(0, 140)) : "",
       folded && (m.attachments || []).some((a) => !a.inline) ? el("span", { class: "ic", title: (m.attachments || []).filter((a) => !a.inline).map((a) => a.name).join(", ") }, icon("clip", 13)) : "",
       el("span", { class: "t", title: new Date(m.date * 1000).toLocaleString() }, W.fullTime(m.date)));
-    const node = el("article", { class: `msg${folded ? " folded" : ""}`, "data-mid": m.id, "aria-label": `Message from ${nameOf(m.from)}` }, head);
+    const node = el("article", { class: `msg${folded ? " folded" : ""}`, "data-mid": m.id, "data-key": key || msgKey(m, last), "aria-label": `Message from ${nameOf(m.from)}` }, head);
     if (folded) return node;
     const body = el("div", { class: "msg-body" });
     if (m.html) body.append(...htmlBody(m));
@@ -780,16 +823,112 @@ pictures blocked until "Show images"). Links open through Galaxia (galaxia.ui.li
     galaxia.ui.link(href).catch(() => { window.open(href, "_blank", "noopener,noreferrer"); });
   }
 
-  // HTML mail, in a sandboxed frame: no scripts (no allow-scripts), a strict CSP, remote pictures only once allowed
-  const FRAME_CSS = `html{background:#fff}body{margin:14px 16px;font:14px/1.5 system-ui,-apple-system,"Segoe UI",sans-serif;color:#1d1d1b;overflow-wrap:anywhere;overflow-x:auto}
-    img{max-width:100%;height:auto}table{max-width:100%}a{color:#0a6bc2}.mx-q{display:none}pre{white-space:pre-wrap}`;
+  // HTML mail, in a sandboxed frame: no scripts (no allow-scripts), a strict CSP, remote pictures only once allowed. It
+  // sits on the panel's own background, in the panel's theme -- no white card: its text in the panel's ink, its links in
+  // the accent, and its colours made to fit (adapt). Its own <style>s come with it (a newsletter's layout, its own dark
+  // mode); hidden until adapted (a second at most), so a white page never flashes in the dark theme.
+  let TH = null;                      // (the theme the thread is drawn in: frameTheme, once a draw)
+  function frameTheme() {
+    let surface = null;
+    for (let n = $("thread"); n && !surface; n = n.parentElement) { const c = rgb(getComputedStyle(n).backgroundColor); if (c && c[3] > 0.5) surface = c; }
+    surface = surface || [255, 255, 255, 1];
+    const ink = rgb(getComputedStyle(document.body).color) || [29, 29, 27, 1];
+    const root = getComputedStyle(document.documentElement);
+    const accent = root.getPropertyValue("--accent").trim() || cssOf(ink);
+    const scheme = root.colorScheme || "normal";
+    return { surface, ink, accent, scheme, dark: lum(surface) < 0.3, key: [surface, ink, accent, scheme].join("|") };
+  }
+  const frameCss = (th) => `:root{color-scheme:${th.scheme}}html,body{background:transparent}` +
+    `body{margin:0;padding:2px 0;font:14px/1.55 system-ui,-apple-system,"Segoe UI",sans-serif;color:${cssOf(th.ink)};overflow-wrap:anywhere;overflow-x:auto}` +
+    `html:not(.mx-ready) body{opacity:0;animation:mx-show 0s 1s forwards}@keyframes mx-show{to{opacity:1}}` +
+    `img{max-width:100%;height:auto}table{max-width:100%}a{color:${th.accent}}.mx-q{display:none}pre{white-space:pre-wrap}`;
+  // colours: [r, g, b, a] from a computed colour (rgb() and rgba() only: any other left as it is)
+  function rgb(s) {
+    const x = /^rgba?\(([^)]+)\)$/.exec((s || "").trim());
+    if (!x) return null;
+    const p = x[1].split(/[\s,/]+/).filter(Boolean);
+    const n = p.map(parseFloat);
+    if (n.length < 3 || !n.slice(0, 3).every(Number.isFinite)) return null;
+    const a = n.length > 3 && Number.isFinite(n[3]) ? (p[3].endsWith("%") ? n[3] / 100 : n[3]) : 1;
+    return [n[0], n[1], n[2], a];
+  }
+  const cssOf = (c) => `rgb(${Math.round(c[0])}, ${Math.round(c[1])}, ${Math.round(c[2])})`;
+  function lum(c) {
+    const f = (v) => { v /= 255; return v <= 0.03928 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4; };
+    return 0.2126 * f(c[0]) + 0.7152 * f(c[1]) + 0.0722 * f(c[2]);
+  }
+  const contrast = (a, b) => { const x = lum(a), y = lum(b); return (Math.max(x, y) + 0.05) / (Math.min(x, y) + 0.05); };
+  function toHsl(c) {
+    const [r, g, b] = c.slice(0, 3).map((v) => v / 255);
+    const hi = Math.max(r, g, b), lo = Math.min(r, g, b), l = (hi + lo) / 2;
+    if (hi === lo) return [0, 0, l];
+    const d = hi - lo, s = l > 0.5 ? d / (2 - hi - lo) : d / (hi + lo);
+    const h = hi === r ? (g - b) / d + (g < b ? 6 : 0) : hi === g ? (b - r) / d + 2 : (r - g) / d + 4;
+    return [h / 6, s, l];
+  }
+  function fromHsl(h, s, l) {
+    if (!s) return [l * 255, l * 255, l * 255, 1];
+    const q = l < 0.5 ? l * (1 + s) : l + s - l * s, p = 2 * l - q;
+    const t = (x) => { x = (x + 1) % 1; return x < 1 / 6 ? p + (q - p) * 6 * x : x < 1 / 2 ? q : x < 2 / 3 ? p + (q - p) * (2 / 3 - x) * 6 : p; };
+    return [t(h + 1 / 3) * 255, t(h) * 255, t(h - 1 / 3) * 255, 1];
+  }
+  // an email's colours made to sit on the panel's background: its own page -- white, a light grey, the panel's colour --
+  // let through to the panel's; in the dark theme its other light backgrounds and borders darkened (their hue kept); then
+  // any text too faint on what is now under it turned over (its lightness: dark grey to light grey, a dark blue link to a
+  // light blue), else in the panel's ink. A coloured band of its own (a header, a button) and pictures stay as they are.
+  function adapt(d, th) {
+    const win = d.defaultView;
+    const all = [d.documentElement, ...d.querySelectorAll("body, body *")];
+    const set = (e, prop, v) => e.style.setProperty(prop, v, "important");
+    const page = (c) => {               // (no hue to speak of and light, or the panel's own colour)
+      const near = c.slice(0, 3).every((v, i) => Math.abs(v - th.surface[i]) <= 8);
+      return near || (Math.max(c[0], c[1], c[2]) - Math.min(c[0], c[1], c[2]) <= 16 && toHsl(c)[2] >= 0.86);
+    };
+    const darker = (c, floor) => { const [h, s, l] = toHsl(c); return fromHsl(h, s * 0.75, floor + (1 - l) * 0.45); };
+    for (const e of all) {
+      const cs = win.getComputedStyle(e);
+      if (cs.backgroundImage === "none") {
+        const bg = rgb(cs.backgroundColor);
+        if (bg && bg[3] > 0.05) {
+          if (page(bg)) set(e, "background-color", "transparent");
+          else if (th.dark && toHsl(bg)[2] > 0.55) set(e, "background-color", cssOf(darker(bg, 0.09)));
+        }
+      }
+      if (th.dark) {
+        for (const side of ["top", "right", "bottom", "left"]) {
+          if (parseFloat(cs.getPropertyValue(`border-${side}-width`)) <= 0 || /none|hidden/.test(cs.getPropertyValue(`border-${side}-style`))) continue;
+          const bc = rgb(cs.getPropertyValue(`border-${side}-color`));
+          if (bc && bc[3] > 0.05 && toHsl(bc)[2] > 0.55) set(e, `border-${side}-color`, cssOf(darker(bc, 0.2)));
+        }
+      }
+    }
+    const under = new Map();
+    const bgOf = (e) => {               // the colour under e's text: its own background, else its parent's, else the panel's
+      if (!e) return th.surface;
+      if (under.has(e)) return under.get(e);
+      const cs = win.getComputedStyle(e);
+      let got = null;                   // (a picture under it: its colour can't be known, so its text is left as it is)
+      if (cs.backgroundImage === "none") { const bg = rgb(cs.backgroundColor); got = bg && bg[3] > 0.5 ? bg : bgOf(e.parentElement); }
+      under.set(e, got);
+      return got;
+    };
+    for (const e of all) {
+      if (![...e.childNodes].some((n) => n.nodeType === 3 && n.nodeValue.trim())) continue;
+      const c = rgb(win.getComputedStyle(e).color), bg = bgOf(e);
+      if (!c || !bg || contrast(c, bg) >= 3) continue;
+      const [h, s, l] = toHsl(c);
+      let to = fromHsl(h, s, 1 - l);
+      if (contrast(to, bg) < 3) to = th.ink;
+      set(e, "color", cssOf(to));
+    }
+  }
   function htmlBody(m) {
-    const imgs = m.images_ok || S.shownImages.has(m.id) || S.settings.images === "always";
+    const imgs = imagesShown(m);
     const out = [];
     if (m.remote_images && !imgs) {
       out.push(el("div", { class: "imgs-note" }, "Pictures from the web are hidden in this message.",
         el("button", { type: "button", onclick: () => { S.shownImages.add(m.id); drawThread(); } }, "Show images"),
-        el("button", { type: "button", onclick: async () => { await post("images", { sender: m.from.address, always: true }).catch(() => {}); m.images_ok = true; drawThread(); } },
+        el("button", { type: "button", onclick: async () => { await post("images", { sender: m.from.address, always: true }).catch(() => {}); S.imagesFrom.add(m.from.address.toLowerCase()); drawThread(); } },
           `Always from ${nameOf(m.from)}`)));
     }
     const doc = new DOMParser().parseFromString(m.html, "text/html");
@@ -802,14 +941,22 @@ pictures blocked until "Show images"). Links open through Galaxia (galaxia.ui.li
     for (const qn of doc.querySelectorAll(".gmail_quote, blockquote[type=cite], #divRplyFwdMsg, .yahoo_quoted")) { qn.classList.add("mx-q"); quoted = true; }
     const showQ = S.shownQuotes.has(m.id);
     const csp = `default-src 'none'; img-src data: ${location.origin}${imgs ? " https: http:" : ""}; style-src 'unsafe-inline'; font-src data:; script-src 'none'; form-action 'none'; base-uri 'none'`;
+    const th = TH || frameTheme();
+    const own = [...doc.head.querySelectorAll("style")].map((s) => s.outerHTML).join("");
     const f = el("iframe", { class: "mailframe", sandbox: "allow-same-origin", referrerpolicy: "no-referrer", title: `Message from ${nameOf(m.from)}`, scrolling: "no" });
-    f.srcdoc = `<!doctype html><html><head><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="${csp}"><meta name="referrer" content="no-referrer"><style>${FRAME_CSS}${showQ ? ".mx-q{display:block}" : ""}</style></head><body>${doc.body.innerHTML}</body></html>`;
-    f.addEventListener("load", () => {
+    const tall = S.frameH.get(m.id);
+    if (tall) f.style.height = `${tall}px`;       // (drawn again -- the theme switched: as tall as it was, nothing below it jumps)
+    f.srcdoc = `<!doctype html><html><head><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="${csp}"><meta name="referrer" content="no-referrer"><style>${frameCss(th)}${showQ ? ".mx-q{display:block}" : ""}</style>${own}</head><body>${doc.body.innerHTML}</body></html>`;
+    // set up once its page is read (adapted before it is shown), else when it has loaded
+    let size = null, tries = 0;
+    const setup = () => {
       const d = f.contentDocument;
-      if (!d) return;
-      const size = () => { f.style.height = `${Math.max(60, d.documentElement.scrollHeight)}px`; };
+      if (size || !d || d.URL !== "about:srcdoc" || d.readyState === "loading" || !d.body) return !!size;
+      try { adapt(d, th); } catch { /* its own colours */ }
+      d.documentElement.classList.add("mx-ready");
+      size = () => { const h = Math.max(20, d.documentElement.scrollHeight); f.style.height = `${h}px`; S.frameH.set(m.id, h); };
       size();
-      try { new ResizeObserver(size).observe(d.body); } catch { /* sized once */ }
+      try { new ResizeObserver(() => size()).observe(d.body); } catch { /* sized on load */ }
       d.addEventListener("click", (e) => {
         const a = e.target.closest && e.target.closest("a[href]");
         if (!a) return;
@@ -817,7 +964,11 @@ pictures blocked until "Show images"). Links open through Galaxia (galaxia.ui.li
         openUrl(a.getAttribute("href"));
       });
       d.addEventListener("keydown", (e) => document.dispatchEvent(new KeyboardEvent("keydown", e)));
-    });
+      return true;
+    };
+    const poll = () => { if (!setup() && f.isConnected && ++tries < 300) requestAnimationFrame(poll); };
+    requestAnimationFrame(poll);
+    f.addEventListener("load", () => { setup(); if (size) size(); });
     out.push(f);
     if (quoted) out.push(el("button", { type: "button", class: "fold-btn", "aria-expanded": String(showQ), "aria-label": showQ ? "Hide quoted text" : "Show quoted text",
       onclick: () => { if (showQ) S.shownQuotes.delete(m.id); else S.shownQuotes.add(m.id); drawThread(); } }, "•••"));
@@ -858,7 +1009,7 @@ pictures blocked until "Show images"). Links open through Galaxia (galaxia.ui.li
       el("div", { class: "tx" }, d.text),
       el("div", { class: "acts" },
         el("button", { type: "button", class: "btn primary", disabled: sending, onclick: () => settleDraft(d, "send") }, icon("send", 13), "Send"),
-        el("button", { type: "button", class: "btn", disabled: sending, onclick: () => openCompose({ mode: d.thread ? "reply" : "new", prefill: d, agentDraft: d.id }) }, "Edit"),
+        el("button", { type: "button", class: "btn", disabled: sending, onclick: () => { const now = S.drafts.get(d.id) || d; openCompose({ mode: now.thread ? "reply" : "new", prefill: now, agentDraft: now.id }); } }, "Edit"),
         el("button", { type: "button", class: "btn quiet", disabled: sending, onclick: () => settleDraft(d, "discard") }, "Discard")));
   }
   async function settleDraft(d, action) {
@@ -971,7 +1122,7 @@ pictures blocked until "Show images"). Links open through Galaxia (galaxia.ui.li
       const firstAt = S.rows.findIndex((r) => ids.includes(r.id));
       S.rows = S.rows.filter((r) => !ids.includes(r.id));
       S.picked.clear();
-      if (firstAt >= 0) S.cur = Math.min(firstAt, Math.max(0, S.rows.length - 1));
+      if (firstAt >= 0) { S.cur = Math.min(firstAt, Math.max(0, S.rows.length - 1)); S.reveal = true; }
       if (wasOpen && ids.includes(wasOpen)) {
         const next = S.rows[S.cur];
         if (next && !opts.stay) openThread(next.id); else closeThread(false);
@@ -1337,7 +1488,9 @@ pictures blocked until "Show images"). Links open through Galaxia (galaxia.ui.li
       } else if (e.key === "Escape" && sug) { e.preventDefault(); e.stopPropagation(); closeSug(); draw(); }
     });
     // an address typed but not yet made a chip: one when the box is sent or saved (Send pressed straight from here)
-    C.flush.push(() => { if (input.isConnected && input.value.trim()) commit(personOf(input.value), false); });
+    const flush = () => { if (input.isConnected && input.value.trim()) commit(personOf(input.value), false); };
+    flush.input = input;
+    C.flush.push(flush);
     input.addEventListener("blur", () => setTimeout(() => {
       if (document.activeElement === input) return;
       if (input.value.trim()) commit(personOf(input.value), false);
@@ -1354,7 +1507,7 @@ pictures blocked until "Show images"). Links open through Galaxia (galaxia.ui.li
   function drawCompose() {
     const C = S.compose;
     if (!C) return;
-    C.flush = [];
+    C.flush = C.flush || [];
     const n = C.node;
     const title = { new: "New message", reply: "Reply", reply_all: "Reply all", forward: "Forward" }[C.mode];
     const head = el("div", { class: "c-head" }, el("span", {}, C.agent_draft ? `${title} · draft by an agent` : title), el("span", { class: "grow" }),
@@ -1406,7 +1559,26 @@ pictures blocked until "Show images"). Links open through Galaxia (galaxia.ui.li
       C.remind ? el("span", { class: "c-note" }, icon("bell", 12), `${C.remind}d`) : "",
       el("span", { class: "saved", "aria-live": "polite" }, C.saved),
       iconBtn("trash", "Discard draft", () => discardCompose())));
-    n.replaceChildren(...parts);
+    // drawn again in place (an account's state told, a From changed): what is the same kept -- the message being written
+    // never taken out, an address being typed kept -- and the focus where it was, so the user's typing never reaches the
+    // panel's keys (e archives, j and k move, # trashes)
+    if (n.drawnFor !== C) { n.replaceChildren(); n.drawnFor = C; }   // ($("compose"): another message's never kept)
+    keepFocused(n, () => keepKids(n, parts));
+    C.flush = C.flush.filter((f) => !f.input || f.input.isConnected);
+  }
+  function keepFocused(box, draw) {
+    const a = document.activeElement;
+    const mine = !!a && a !== box && box.contains(a);
+    const sel = window.getSelection();
+    const range = mine && sel && sel.rangeCount ? sel.getRangeAt(0).cloneRange() : null;
+    const pos = mine && typeof a.selectionStart === "number" ? [a.selectionStart, a.selectionEnd] : null;
+    draw();
+    if (!mine || !a.isConnected || document.activeElement === a) return;
+    a.focus({ preventScroll: true });
+    try {
+      if (pos) a.setSelectionRange(pos[0], pos[1]);
+      else if (range) { sel.removeAllRanges(); sel.addRange(range); }
+    } catch { /* the focus alone */ }
   }
   function format(cmd) { S.compose.editor.focus(); document.execCommand(cmd, false, null); changed(); }
   function linkPop(anchor) {
@@ -2005,6 +2177,7 @@ pictures blocked until "Show images"). Links open through Galaxia (galaxia.ui.li
     }
     if (!S.rows.length) return;
     S.cur = Math.max(0, Math.min(S.rows.length - 1, S.cur + d));
+    S.reveal = true;
     drawList();
     if (d > 0 && S.cur >= S.rows.length - 5) more();     // (near the end of what's read: the next page)
   }
@@ -2099,8 +2272,14 @@ pictures blocked until "Show images"). Links open through Galaxia (galaxia.ui.li
         S.accounts = x.setup.accounts || [];
         const now = S.accounts.map((a) => a.key).join(" ");
         if (S.scope && S.scope !== "all" && !acct(S.scope)) S.scope = "all";
-        // an account added or removed, or the mail first reached: everything read again
-        if (had !== now || (x.setup.status === "connected" && was !== "connected")) { reload(S.screen && had !== now && now ? "accounts" : ""); return; }
+        // an account added or removed, or the mail first reached: everything read again. The mail reached again (an
+        // account back from offline, or failing no more) with mail already drawn: read again where it is -- the open
+        // thread, the reply being written in it, the list's page and its scroll all kept
+        if (had !== now) { reload(S.screen && now ? "accounts" : ""); return; }
+        if (x.setup.status === "connected" && was !== "connected") {
+          if (!S.rows.length && !S.open) { reload(); return; }
+          refresh();
+        }
         if (S.screen === setupScreen && x.setup.signing_in) showScreen(setupScreen);
         else if (!S.accounts.length && x.setup.provider !== "sample") showScreen(setupScreen);
         else if (S.screen && x.setup.sign_error) showScreen(setupScreen);
@@ -2188,6 +2367,9 @@ pictures blocked until "Show images"). Links open through Galaxia (galaxia.ui.li
   $("compact").setAttribute("aria-label", "Show Mail whole");
   $("compact").addEventListener("click", whole);
   $("compact").addEventListener("keydown", (e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); whole(); } });
+  // the theme switched: an open thread's emails drawn again in its colours (each as tall as it was: msgKey has the theme)
+  new MutationObserver(() => { if (S.open && S.thread && S.thread.thread.messages && TH && frameTheme().key !== TH.key) drawThread(); })
+    .observe(document.documentElement, { attributes: true, attributeFilter: ["data-ag-theme", "style", "class"] });
   galaxia.ui.mode((mode) => {
     S.mode = mode;
     $("app").classList.toggle("is-compact", mode === "compact");
@@ -2195,6 +2377,25 @@ pictures blocked until "Show images"). Links open through Galaxia (galaxia.ui.li
   });
 
   // ---------------------------------------------------------------- start
+  // the mail reached again: what reload reads, read again and drawn where it is (no view opened again, no thread closed)
+  async function refresh() {
+    let got;
+    try { got = await get("state"); } catch { return; }
+    S.setup = got.setup || S.setup;
+    S.settings = got.settings || S.settings;
+    S.account = got.account || S.account;
+    S.labels = got.labels || S.labels;
+    S.splits = got.splits || S.splits;
+    S.counts = got.counts || S.counts;
+    S.drafts = new Map((got.drafts || []).map((d) => [d.id, d]));
+    S.held = got.held || S.held;
+    S.triaging = new Set(got.triaging || []);
+    S.older = got.older || null;
+    drawBar(); drawNav();
+    if (!S.screen) await loadList();
+    if (S.open) openThread(S.open, { keep: true });
+    drawCompact();
+  }
   async function reload(then) {
     let got;
     try { got = await get("state"); } catch (e) { got = { setup: { status: "error", error: why(e) } }; }

@@ -20,7 +20,7 @@ import zlib
 from typing import Dict, Iterable, List, Optional, Tuple
 
 from galaxia_mail.mime import html_to_text, people, person
-from galaxia_mail.providers.base import HistoryGone, NotFoundError, Provider
+from galaxia_mail.providers.base import HistoryGone, NotFoundError, Offline, Provider
 
 ME = {"name": "Jordan Lee", "address": "jordan@northwind.example"}
 HIRING = {"name": "Northwind Hiring", "address": "hiring@northwind.example"}
@@ -178,6 +178,7 @@ class Sample(Provider):
         self.box = box
         self.me = dict(BOXES[box]["me"])
         self.path = os.path.join(folder, BOXES[box]["file"]) if folder else None
+        self.offline = False             # (the backend's sample/offline: its changes out of reach, as Gmail's offline)
         self.lock = threading.RLock()
         self.files: Dict[str, bytes] = {}
         got = None
@@ -540,6 +541,8 @@ class Sample(Provider):
         return str(self.state["version"])
 
     def changes(self, cursor: str) -> Tuple[List[str], str]:
+        if self.offline:
+            raise Offline("The sample mailbox is out of reach (sample/offline).")
         with self.lock:
             try:
                 since = int(cursor)

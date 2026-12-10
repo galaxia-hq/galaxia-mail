@@ -39,8 +39,8 @@ Mail never sends on an agent's behalf: only the user's Send in the panel sends.
 Its panel's requests, each a route (the panel's galaxia.request): GET state, list, thread, contact, contacts,
 attachment, searches, setup; POST act, view, send, unsend, upload, draft/save, draft/delete, draft/settle, ai/write,
 ai/ask, settings, images, connect (an account added, or signed in again), disconnect (every account), account/remove,
-account/update, account/default, notified, undo_agent, scheduled/cancel, label/create, sync, sample/deliver and
-sample/reset (the sample provider only); google/use_found (a client file found in the downloads, kept, then
+account/update, account/default, notified, undo_agent, scheduled/cancel, label/create, sync, sample/deliver,
+sample/offline and sample/reset (the sample provider only); google/use_found (a client file found in the downloads, kept, then
 signed in with), google/auto, google/auto/cancel, google/auto/answer, google/auto/dismiss ("Set it up for me": the
 app's agent making the client in the Browser). What the panels are told: {kind: status | threads | new | draft | held |
 sent | written | answer | activity | settings | triaging | counts | labels | accounts}."""
@@ -371,6 +371,11 @@ def setup(galaxia, provider=None) -> "Mail":
     @galaxia.requests.post("sample/deliver")
     def sample_deliver(here, body):
         return app.sample_deliver(_object(body))
+
+    @galaxia.requests.post("sample/offline")
+    def sample_offline(here, body):
+        app.sample_offline(_object(body))
+        return {"ok": True}
 
     @galaxia.requests.post("sample/reset")
     def sample_reset(here, body):
@@ -3714,6 +3719,21 @@ class Mail:
                                  thread_id=str(ask.get("thread") or ""))
         self.kick()
         return got
+
+    def sample_offline(self, ask: dict) -> None:
+        """The sample accounts -- or `account` (its key, address or name) -- out of reach (`offline`, true unless said
+        false), as Gmail is when the network drops, until said false: the panel's browser tests see an account go
+        offline and come back. Synced at once."""
+        if self.kind != "sample":
+            raise Refused("Only the sample mailbox goes offline on request.")
+        one = self.find_account(ask.get("account")) if ask.get("account") else None
+        if ask.get("account") and one is None:
+            raise Invalid("Which account?")
+        for a in [one] if one else list(self.accounts.values()):
+            if hasattr(a.provider, "offline"):
+                a.provider.offline = ask.get("offline", True) is not False
+                a.last_try = 0.0                   # (tried again at once, not after RETRY_EVERY)
+        self.kick()
 
     def sample_reset(self) -> None:
         """The sample accounts made again -- work and personal, each as first made -- and everything Mail kept of

@@ -620,6 +620,18 @@ class SettingsTest(Base):
         self.assertEqual(self.ask("GET", "state")["settings"]["undo_seconds"], 10)
         self.assertTrue(self.told("reset"))
 
+    def test_the_sample_goes_offline_on_request_and_comes_back(self):
+        self.ask("POST", "sample/offline", {"offline": True})
+        self.app.sync()
+        self.assertEqual(self.app.status, "offline")
+        self.assertEqual(self.told("status")[-1]["setup"]["status"], "offline")
+        self.assertIn("t-budget", self.ids("split:important"))            # (what is kept, still shown)
+        self.ask("POST", "sample/offline", {"offline": False})
+        self.app.sync()
+        self.assertEqual(self.app.status, "connected")
+        self.assertEqual(self.told("status")[-1]["setup"]["status"], "connected")
+        self.refused("POST", "sample/offline", {"account": "nobody@example.org"})
+
     def test_sample_mail_can_be_delivered_and_sign_in_adds_a_made_up_account(self):
         self.ask("POST", "sample/deliver", {"from": "leo", "subject": "Hello"})
         got = self.ask("POST", "connect", {"client_json": "{}"})      # (no Google: the next sample account, at once)

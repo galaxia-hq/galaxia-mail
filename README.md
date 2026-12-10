@@ -29,7 +29,9 @@ JavaScript, HTML and CSS).
   unread, snooze, star, trash.
 - **Threads:** earlier messages folded, quoted text folded, attachments with image and PDF previews. HTML mail is shown
   in a sandboxed frame with no scripts, and pictures from the web stay hidden until you show them (once, or always for
-  that sender). The sender's details and your recent threads with them are beside the thread.
+  that sender). It sits on the panel's own background in your theme, not on a white card: an email's own white or
+  light grey page lets the panel's show through, and in the dark theme its other light colours are darkened and any text
+  too faint to read is made light; its own coloured bands and pictures stay as they are. The sender's details and your recent threads with them are beside the thread.
 - **Sending:** contact autocomplete, simple formatting, a signature, drafts kept in Gmail's Drafts, undo send (10 s by
   default), send later, and "remind me if no one replies".
 - **Snooze:** Gmail has none, so Mail archives the thread and puts it back in your inbox at the time you pick ("later
