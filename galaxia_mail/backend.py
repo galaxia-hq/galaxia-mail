@@ -24,10 +24,11 @@ attached to it. (Mail from before accounts -- one mailbox -- becomes the first a
     agents            draft (mail_draft: a draft waiting in the panel and in Gmail's Drafts, sent only by the
                       user's click; the agent told: sent, edited then sent, or discarded), label (mail_label:
                       archive, star, label, snooze -- each undoable in the panel, and said there), read and search
-    the app's agent   started on demand (agents.start, named "Mail") and sent "(Mail · ...)" messages: a batch of new
-                      threads to sort (mail_triage: split, marks, a one-line summary, suggested replies), at most
-                      every TRIAGE_EVERY seconds; a draft to write in the user's voice (mail_write); a question about
-                      the inbox (mail_answer); a follow-up to draft (mail_draft)
+    the app's agent   started on demand (agents.start, named "Mail", its first message given its kind and fields as
+                      agents.send gives each later one) and sent "(Mail · ...)" messages: a batch of new threads to
+                      sort (mail_triage: split, marks, a one-line summary, suggested replies), at most every
+                      TRIAGE_EVERY seconds; a draft to write in the user's voice (mail_write); a question about the
+                      inbox (mail_answer); a follow-up to draft (mail_draft)
 
 Mail never sends on an agent's behalf: only the user's Send in the panel sends.
 
@@ -2652,7 +2653,7 @@ class Mail:
             if inst is None:
                 self.agent_error = "Open the Mail panel so its AI can start."
                 return False
-            ch = inst.agents.start(text, name=AGENT_NAME)
+            ch = inst.agents.start(text, name=AGENT_NAME, **(said or {}))    # (1.16) its first message Mail's too
             self.store.set_setting("agent", {"instance": inst.instance.id, "gatherer": inst.instance.gatherer,
                                              "channel": ch})
             self.agent_error = ""
@@ -3103,7 +3104,8 @@ class Mail:
                                "formal": "make it more formal", "grammar": "fix the grammar"}[change]
         text = self._write_message(a["id"], compose, instruction, change)
         here = self.galaxia.at(instance) if instance else None
-        if not self._tell_agent(text, {"kind": "write", "fields": {"what": what[:80]}}, instance=here):
+        fields = {"what": what[:80], **({"words": instruction} if instruction else {})}  # (1.16) what they typed, whole
+        if not self._tell_agent(text, {"kind": "write", "fields": fields}, instance=here):
             self.store.answer(a["id"], {"error": self.agent_error}, status="failed")
             raise Refused(self.agent_error or "Mail's AI couldn't be reached.")
         return {"request": a["id"]}
@@ -3181,7 +3183,8 @@ class Mail:
                 "who), and `threads`: the ids of the threads it comes from. If the mail doesn't say, answer that. "
                 "Don't change, label or draft anything.")
         here = self.galaxia.at(instance) if instance else None
-        if not self._tell_agent(text, {"kind": "ask", "fields": {"question": question[:80]}}, instance=here):
+        if not self._tell_agent(text, {"kind": "ask", "fields": {"question": question[:80], "words": question}},
+                                instance=here):
             self.store.answer(a["id"], {"error": self.agent_error}, status="failed")
             raise Refused(self.agent_error or "Mail's AI couldn't be reached.")
         return {"request": a["id"]}

@@ -99,6 +99,10 @@ class ManifestTest(unittest.TestCase):
         self.assertEqual(m.link("thread/t-1")[1], {"id": "t-1"})
         self.assertEqual(m.link("search/from:maya budget")[1], {"query": "from:maya budget"})
         self.assertEqual([x.kind for x in m.messages], ["triage", "write", "ask", "followup", "setup"])
+        # (1.16) the user's requests shown to the group as their line; Mail's own work never; setup kept whole
+        self.assertEqual([(x.kind, x.shared, x.kept) for x in m.messages],
+                         [("triage", "none", "line"), ("write", "line", "line"), ("ask", "line", "line"),
+                          ("followup", "none", "line"), ("setup", "line", "")])
         self.assertTrue(m.capabilities.message_agents and m.capabilities.notify and m.capabilities.context)
         self.assertIn("You never send mail", m.instructions)
         for f in ("panel/index.html", "panel/panel.js", "panel/panel.css", "panel/when.js", "panel/google-setup.js",
@@ -389,6 +393,8 @@ class OwnAgentTest(Base):
         self.assertEqual(started["name"], "Mail")
         self.assertTrue(started["text"].startswith("(Mail · triage: "))
         self.assertIn("### thread t-budget", started["text"])
+        self.assertEqual(started["kind"], "triage")                 # (1.16) its first message Mail's, not the user's
+        self.assertGreater(started["fields"]["count"], 0)
         self.assertIn("t-budget", self.told("triaging")[-1]["threads"])
         ch = started["channel"]
         got = self.ok("triage", {"threads": [
@@ -427,16 +433,30 @@ class OwnAgentTest(Base):
         self.assertIn("(Mail · write: yes, I'll bring the numbers)", started["text"])
         self.assertIn("Could you bring the usage numbers", started["text"])
         self.assertIn(f'request "{got["request"]}"', started["text"])
+        self.assertEqual((started["kind"], started["fields"]),
+                         ("write", {"what": "yes, I'll bring the numbers", "words": "yes, I'll bring the numbers"}))
         self.ok("write", {"request": got["request"], "text": "Hi Priya, I'll bring them."}, caller=started["channel"])
         (w,) = self.told("written")
         self.assertEqual((w["request"], w["text"]), (got["request"], "Hi Priya, I'll bring them."))
         self.assertTrue(self.tool("write", {"request": "nope", "text": "x"})[1])
         self.refused("POST", "ai/write", {"compose": {}, "change": "louder"})
 
+    def test_what_the_user_typed_goes_whole_as_words_and_a_button_has_none(self):
+        typed = "tell Priya yes" + " and that the usage numbers come on Friday" * 4
+        self.ask("POST", "ai/write", {"compose": {"thread": "t-review"}, "instruction": typed})
+        (started,) = self.fake.platform.started
+        self.assertEqual(started["fields"], {"what": typed[:80], "words": typed})
+        self.ask("POST", "ai/write", {"compose": {"thread": "t-review", "text": "Yes. Numbers Friday."},
+                                      "change": "friendlier"})
+        sends = [a for c, a in self.fake.platform.calls if c == "agents.send"]
+        self.assertEqual((sends[-1]["kind"], sends[-1]["fields"]), ("write", {"what": "make it friendlier"}))
+
     def test_ask_ai_answers_in_the_panel_with_its_threads(self):
         got = self.ask("POST", "ai/ask", {"question": "When is my flight to Denver?"})
         (started,) = self.fake.platform.started
         self.assertIn("(Mail · ask: When is my flight to Denver?)", started["text"])
+        self.assertEqual((started["kind"], started["fields"]),
+                         ("ask", {"question": "When is my flight to Denver?", "words": "When is my flight to Denver?"}))
         self.ok("answer", {"request": got["request"], "answer": "Saturday at 8:05 AM.", "threads": ["t-flight"]},
                 caller=started["channel"])
         (a,) = self.told("answer")
@@ -462,6 +482,20 @@ class OwnAgentTest(Base):
         self.assertEqual(len(self.app._outbox), 1)
         self.app._send_later()
         self.assertIn((ch, "(Mail · ask: y)"), self.fake.platform.sent)
+
+    def test_a_question_goes_whole_as_words_beside_its_short_line(self):
+        question = "Which of the invoices from Northwind this quarter are still unpaid, and who sent each of them?"
+        self.ask("POST", "ai/ask", {"question": question})
+        (started,) = self.fake.platform.started
+        self.assertEqual(started["fields"], {"question": question[:80], "words": question})
+
+    def test_a_message_kept_for_later_starts_its_agent_with_its_kind(self):
+        said = {"kind": "followup", "fields": {"subject": "Slides for Monday"}}
+        self.app._later("(Mail · follow-up: Slides for Monday)", said, "followup:t-slides")
+        self.app._send_later()                                  # no agent yet: the resend starts it, as Mail's message
+        (started,) = self.fake.platform.started
+        self.assertEqual((started["text"], started["kind"], started["fields"]),
+                         ("(Mail · follow-up: Slides for Monday)", "followup", {"subject": "Slides for Monday"}))
 
     def test_with_its_agent_off_the_ai_says_so(self):
         with mock.patch.dict(os.environ, {be.AGENT_ENV: "off"}):

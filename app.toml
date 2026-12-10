@@ -12,7 +12,7 @@ description = "your Gmail, fast and keyboard-first, with AI that sorts, summariz
 instances = "one"
 access = "task"
 mark = "mark.svg"
-galaxia = "1.11"
+galaxia = "1.16"
 instructions = """Mail is the user's own Gmail, shown in the platform's Mail panel. Read it with mail_read: with no
 `thread`, what the user has open in the panel, their inbox by split (Important, Other, News, Notifications and their
 own) and the drafts waiting for them; with `thread` (a thread's id, a message's id, or "open": what the user has open
@@ -76,30 +76,43 @@ pattern = '^(?=\(Mail · [^:)\n]*: ([^)\n]*)\))\(Mail · ([^:)\n]*):'
 otherwise = "From Mail"
 
 # (1.11) What its messages to its own agent are, as Chat and the list say them: its own asks, never the user's words.
+# (1.16) What the group's other agents are shown of each (`shared`): "line", a request the user made in the panel, its
+# line and the words they typed (the field `words`) alone, never the mail it carries; "none", Mail's own work (sorting,
+# follow-ups), never shown. What Mail's agent keeps of a turn once it is over (`kept`): "line", its line and its answer,
+# for asks each of which stands alone -- not setup's, whose second message goes on from the first's steps.
 [[messages]]
 kind = "triage"
 shape = "notice"
 line = "Sort {count} new threads"
+shared = "none"
+kept = "line"
 
 [[messages]]
 kind = "write"
 shape = "notice"
 line = "Write: {what}"
+shared = "line"
+kept = "line"
 
 [[messages]]
 kind = "ask"
 shape = "notice"
 line = "Ask: {question}"
+shared = "line"
+kept = "line"
 
 [[messages]]
 kind = "followup"
 shape = "notice"
 line = "Draft a follow-up: {subject}"
+shared = "none"
+kept = "line"
 
 [[messages]]
 kind = "setup"
 shape = "notice"
 line = "Google setup: {what}"
+shared = "line"
 
 # the mailbox read again every minute (and the backend started with the platform), besides its own 30-second polling
 [[schedules]]
