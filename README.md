@@ -1,7 +1,7 @@
 # Mail
 
 Your Gmail beside your agents, used in the style of Superhuman: a split inbox, keyboard-first, with AI done by the
-app's own agent. Agents attached to Mail can read, search, label and draft mail. Only you send it.
+app's own agent. Every agent of its group can read, search, label and draft mail. Only you send it.
 
 An app of [Galaxia](https://github.com/galaxia-hq/Galaxia) (`app.toml`: what it is, its tools, what it may do). Its
 backend is the Python package `galaxia_mail` (`python -m galaxia_mail.backend`), its panel `panel/` (plain
@@ -34,7 +34,7 @@ JavaScript, HTML and CSS).
   default), send later, and "remind me if no one replies".
 - **Snooze:** Gmail has none, so Mail archives the thread and puts it back in your inbox at the time you pick ("later
   today", "next week", or a time in words such as "friday 3pm").
-- **AI, by Mail's own agent:** a one-line summary of each thread, marks (Needs reply, Waiting, Meeting, FYI), 2-3
+- **AI, by Mail's own agent** (named "Mail", made with Mail as it opens): a one-line summary of each thread, marks (Needs reply, Waiting, Meeting, FYI), 2-3
   suggested replies, Write with AI (`⌘J` in a message: say what to write, then Shorter, Friendlier, More formal or Fix
   grammar), Ask AI about your inbox, and follow-up drafts when no one replied. New threads are sent to the agent in
   batches, a few minutes apart. Each feature can be turned off in Settings.

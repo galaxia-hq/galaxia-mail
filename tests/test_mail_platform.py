@@ -65,3 +65,34 @@ class PlatformTest(HomeBase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class OwnAgentTest(HomeBase):
+    """(1.17, Galaxia's DESIGN.md step 44) A new Mail on a real platform, its AI on (the stub in every harness's
+    place): its own agent made as it opens -- named "Mail", attached to it -- and Mail's first ask sent to it, no
+    other agent started."""
+
+    def setUp(self):
+        super().setUp()
+        env = unittest.mock.patch.dict(os.environ, {"GALAXIA_MAIL_PROVIDER": "sample"})
+        env.start()
+        self.addCleanup(env.stop)
+        os.environ.pop("GALAXIA_MAIL_AGENT", None)
+        self.d = Platform(apps=[FOLDER]).within(self)
+        self.inst = self.d.open("mail", "g")
+
+    def mails(self):
+        """The group's agents named "Mail", as the page lists them."""
+        home = self.d.get("/api/home")
+        g = next(x for x in home["gatherers"] if x["name"] == "g")
+        named = lambda a: a.get("name").get("text") if isinstance(a.get("name"), dict) else a.get("name")  # noqa: E731
+        return [a["channel"] for a in g["agents"] if named(a) == "Mail"]
+
+    def test_made_as_it_opens_and_asked_first(self):
+        (own,) = self.d.agents_of(self.inst)
+        self.assertEqual(self.mails(), [own])
+        status, got, _ = self.d.app_ask("mail", self.inst, "POST", "ai/ask", {"question": "When is my flight to Denver?"})
+        self.assertLess(status, 400, got)
+        self.assertEqual(self.d.app_ask("mail", self.inst, "GET", "state")[1]["setup"]["ai_error"], "")   # sent
+        self.assertEqual(self.d.agents_of(self.inst), [own])          # no other agent started for it
+        self.assertEqual(self.mails(), [own])

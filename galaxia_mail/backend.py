@@ -24,8 +24,12 @@ attached to it. (Mail from before accounts -- one mailbox -- becomes the first a
     agents            draft (mail_draft: a draft waiting in the panel and in Gmail's Drafts, sent only by the
                       user's click; the agent told: sent, edited then sent, or discarded), label (mail_label:
                       archive, star, label, snooze -- each undoable in the panel, and said there), read and search
-    the app's agent   started on demand (agents.start, named "Mail", its first message given its kind and fields as
-                      agents.send gives each later one) and sent "(Mail · ...)" messages: a batch of new threads to
+    the app's agent   its own, made with the instance (1.17's [[agents]], named "Mail": taken as Mail's the first time
+                      it is asked, and kept; renamed, an instance's one attached agent), else -- an instance
+                      opened before, with none -- started on demand
+                      (agents.start, named "Mail", its first message given its kind and fields as agents.send gives
+                      each later one); kept in the setting "agent", and one kept that is gone (attached to no instance:
+                      discarded) never sent to. Sent "(Mail · ...)" messages: a batch of new threads to
                       sort (mail_triage: split, marks, a one-line summary, suggested replies), at most every
                       TRIAGE_EVERY seconds; a draft to write in the user's voice (mail_write); a question about the
                       inbox (mail_answer); a follow-up to draft (mail_draft)
@@ -2619,18 +2623,46 @@ class Mail:
         return (self.store.setting("agent") or {}).get("channel", "")
 
     def _agent(self) -> Optional[Tuple[Here, str]]:
+        """Mail's agent and an instance it is attached to: the one kept (the setting "agent"), where it is attached
+        still; else -- none kept, or the one kept gone -- the instance's own (`_own`). None: neither."""
         a = self.store.setting("agent")
-        if not a:
-            return None
-        found = []
+        if a:
+            found = []
+            for i in self.instances():
+                try:
+                    if a.get("channel") in i.agents.attached():
+                        found.append(i)
+                except GalaxiaError:
+                    pass
+            inst = next((i for i in found if i.instance.id == a.get("instance")), found[0] if found else None)
+            if inst is not None:
+                return inst, a["channel"]
+        return self._own()
+
+    def _own(self) -> Optional[Tuple[Here, str]]:
+        """(1.17) The agent the platform made with an instance ([[agents]], attached to it): the one named AGENT_NAME;
+        else -- renamed by the user -- an instance's one attached agent (since Galaxia's step 44 an app's own agents
+        alone are attached). Kept as Mail's from now on -> it and its instance; None: no instance has one."""
+        listed = []
         for i in self.instances():
             try:
-                if a.get("channel") in i.agents.attached():
-                    found.append(i)
+                rows = [r for r in i.agents.list() if r.get("channel")]
             except GalaxiaError:
-                pass
-        inst = next((i for i in found if i.instance.id == a.get("instance")), found[0] if found else None)
-        return (inst, a["channel"]) if inst is not None else None
+                continue
+            listed.append((i, rows))
+            for r in rows:
+                name = r.get("name")
+                name = name.get("text") if isinstance(name, dict) else name
+                if name == AGENT_NAME:
+                    return self._keep_agent(i, str(r["channel"]))
+        lone = next(((i, rows[0]) for i, rows in listed if len(rows) == 1), None)
+        return self._keep_agent(lone[0], str(lone[1]["channel"])) if lone else None
+
+    def _keep_agent(self, inst: Here, channel: str) -> Tuple[Here, str]:
+        """`channel` kept as Mail's agent (the setting "agent"), with the instance it is attached to."""
+        self.store.set_setting("agent", {"instance": inst.instance.id, "gatherer": inst.instance.gatherer,
+                                         "channel": channel})
+        return inst, channel
 
     def _tell_agent(self, text: str, said: Optional[dict] = None, key: Optional[str] = None,
                     instance: Optional[Here] = None) -> bool:
@@ -2653,6 +2685,7 @@ class Mail:
             if inst is None:
                 self.agent_error = "Open the Mail panel so its AI can start."
                 return False
+            # (an instance with no agent of its own: one opened before Galaxia's step 44, 1.17's [[agents]])
             ch = inst.agents.start(text, name=AGENT_NAME, **(said or {}))    # (1.16) its first message Mail's too
             self.store.set_setting("agent", {"instance": inst.instance.id, "gatherer": inst.instance.gatherer,
                                              "channel": ch})

@@ -5,13 +5,9 @@
 // run once; search with its recent searches, Esc and Down; Ask AI's button, its suggestions, an answer with its sources
 // (the app's agent answering with its tool), its close; and Mail minimized to its small form and back.
 import { expect, modKey, test } from "./galaxia/test";
-import { alone } from "./galaxia/app-panels";
 import { appGet, asked, focusList, opened, tool } from "./mail";
-import { CLAUDE, GATHERER, openActor } from "./galaxia/home";
+import { sidebarRows } from "./galaxia/sidebar";
 
-test.afterEach(async ({ page }) => {
-  await alone(page, "mail", false);
-});
 
 test("Settings: every switch and choice kept, VIPs, splits, Back and Esc", async ({ page }) => {
   const { panel, instance } = await opened(page);
@@ -212,20 +208,10 @@ test("Search and Ask AI: recent searches, Esc and Down; suggestions, an answer a
 });
 
 test("Minimized: Mail's small form -- unread in Important and who wrote -- and whole again", async ({ page }) => {
-  // (minimized as an actor's pane is: Mail above the actor whose task it is in, its pane's Minimize)
+  // (minimized as an actor's pane is: Mail above its own agent -- made with it, 1.17's [[agents]] -- their row in the
+  // list clicked, its pane's Minimize)
   const { instance } = await opened(page);
-  const home = await (await page.request.get("/api/home")).json();
-  const find = (x: unknown): string => {
-    if (!x || typeof x !== "object") return "";
-    const o = x as { channel?: string; name?: { text?: string } };
-    if (o.channel && o.name && o.name.text === CLAUDE) return o.channel;
-    for (const v of Object.values(o)) { const got = find(v); if (got) return got; }
-    return "";
-  };
-  const channel = find(home);
-  const r = await page.request.post("/api/apps/open", { data: { app: "mail", gatherer: GATHERER, channel } });
-  expect(r.ok(), await r.text()).toBe(true);
-  await openActor(page, CLAUDE);
+  await sidebarRows(page).filter({ hasText: "Mail" }).first().click();
   await page.mouse.move(0, 0);
   const pane = page.locator(".app-pane[data-app=mail]").filter({ has: page.locator(`iframe[src*="${instance}"]`) }).first();
   const panel = pane.frameLocator("iframe");

@@ -12,7 +12,7 @@ description = "your Gmail, fast and keyboard-first, with AI that sorts, summariz
 instances = "one"
 access = "task"
 mark = "mark.svg"
-galaxia = "1.16"
+galaxia = "1.17"
 instructions = """Mail is the user's own Gmail, shown in the platform's Mail panel. Read it with mail_read: with no
 `thread`, what the user has open in the panel, their inbox by split (Important, Other, News, Notifications and their
 own) and the drafts waiting for them; with `thread` (a thread's id, a message's id, or "open": what the user has open
@@ -54,9 +54,10 @@ about = "A message: its id, as mail_read shows it. It opens in its thread."
 form = "search/<query...>"
 about = "A search of the user's mail, in Gmail's search syntax (URL-encoded)."
 
-[agent]
-offered = true
-name = "Mail"
+# (1.17) Its own agent, made by the platform as an instance opens (Galaxia's DESIGN.md step 44), named "Mail": started once
+# Mail messages it -- its AI's asks. Every agent of the group may use Mail; none is added to it.
+[[agents]]
+name = "{app}"
 
 [backend]
 command = ["python", "-m", "galaxia_mail.backend"]

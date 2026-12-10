@@ -4,12 +4,11 @@
 import type { FrameLocator, Page } from "@playwright/test";
 import { expect } from "./galaxia/test";
 import { GATHERER, open } from "./galaxia/home";
-import { alone, appPost, kitLoaded, openApp } from "./galaxia/app-panels";
+import { appPost, kitLoaded, openApp } from "./galaxia/app-panels";
 
 export { appPost };
 
 export async function opened(page: Page, settings: object = {}): Promise<{ panel: FrameLocator; instance: string }> {
-  await alone(page, "mail");
   await open(page);
   const mail = await openApp(page, "Mail", "mail");
   await kitLoaded(mail.panel);

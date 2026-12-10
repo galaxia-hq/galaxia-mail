@@ -10,7 +10,7 @@ import type { BrowserContext, FrameLocator, Page } from "@playwright/test";
 import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { expect, test } from "./galaxia/test";
-import { alone, appPost, kitLoaded, openApp } from "./galaxia/app-panels";
+import { appPost, kitLoaded, openApp } from "./galaxia/app-panels";
 import { GATHERER, open } from "./galaxia/home";
 
 const DIR = process.env.MAIL_E2E_SETUP as string;
@@ -32,7 +32,6 @@ function emptied(folder: string) {
 async function opened(page: Page, context: BrowserContext, before?: () => void) {
   // (Google's own pages never reached: whatever the browser would open there is answered here)
   await context.route(/^https?:\/\/([^/]*\.)?(google\.com|googleapis\.com)\//, (r) => r.fulfill({ status: 200, contentType: "text/html", body: "<title>Google, played</title>" }));
-  await alone(page, "mail");
   await open(page);
   let got = await openApp(page, "Mail", "mail");
   await kitLoaded(got.panel);
@@ -74,9 +73,6 @@ async function consentOpened(context: BrowserContext, press: () => Promise<unkno
 
 test.describe.configure({ timeout: 90_000 });   // (each opens the panel twice: slow on a loaded machine)
 
-test.afterEach(async ({ page }) => {
-  await alone(page, "mail", false);
-});
 
 test("Setup: Set it up for me offered; under Use another client, the console's steps and the client JSON, checked, pasted or dropped", async ({ page, context }) => {
   const { panel, scr } = await opened(page, context);

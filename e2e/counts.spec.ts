@@ -4,12 +4,8 @@
 // keeps: the Python tests, test_counts.py.)
 import type { FrameLocator } from "@playwright/test";
 import { expect, test } from "./galaxia/test";
-import { alone } from "./galaxia/app-panels";
 import { appGet, appPost, focusList, opened } from "./mail";
 
-test.afterEach(async ({ page }) => {
-  await alone(page, "mail", false);
-});
 
 type N = { total: number; unread: number };
 const shown = (c: N) => (c.total ? `${c.unread}/${c.total}` : "");

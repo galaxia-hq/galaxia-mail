@@ -3,12 +3,8 @@
 // message sent from the other account; and the Accounts settings: a name, a colour, a signature, the default, an
 // account added and removed.
 import { expect, modKey, test } from "./galaxia/test";
-import { alone } from "./galaxia/app-panels";
 import { appGet, appPost, focusList, opened } from "./mail";
 
-test.afterEach(async ({ page }) => {
-  await alone(page, "mail", false);
-});
 
 test("Accounts: All inboxes and each account, by the folders, Ctrl+digits and the palette", async ({ page }) => {
   const { panel } = await opened(page);

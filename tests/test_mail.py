@@ -386,6 +386,13 @@ class DraftFlowTest(Base):
 
 
 class OwnAgentTest(Base):
+    """Mail's own agent. The instance with no agent attached to it here (Base's c1 detached): since Galaxia's step 44
+    only an app's own agents are attached, and one lone attached agent is taken for Mail's own."""
+
+    def setUp(self):
+        super().setUp()
+        self.fake.detach(self.inst, "c1")
+
     def test_triage_starts_its_agent_then_sends_with_a_kind_and_the_tool_sorts(self):
         self.app.triage_first = 0
         self.app.tick()
@@ -417,6 +424,59 @@ class OwnAgentTest(Base):
         self.assertTrue(text.startswith("(Mail · triage: 1 new thread"))
         sends = [a for c, a in self.fake.platform.calls if c == "agents.send"]
         self.assertEqual(sends[-1]["kind"], "triage")
+
+    def ask_ai(self):
+        return self.ask("POST", "ai/ask", {"question": "When is my flight to Denver?"})
+
+    def test_an_instance_from_before_keeps_the_agent_it_started(self):
+        """(Galaxia's step 44) An instance opened before it, its agent kept in the setting "agent": that agent asked
+        still, none started, the one named "Mail" another instance's or none."""
+        self.fake.attach(self.inst, "c1")
+        self.app.store.set_setting("agent", {"instance": self.inst.id, "gatherer": self.inst.gatherer, "channel": "c1"})
+        self.ask_ai()
+        self.assertEqual(self.fake.platform.started, [])
+        self.assertEqual([c for c, _ in self.fake.platform.sent], ["c1"])
+
+    def test_one_kept_that_is_gone_gives_way_to_the_instances_own(self):
+        """The agent kept gone (discarded: attached to no instance): the instance's own -- 1.17's [[agents]], named
+        "Mail" -- asked and kept, none started, the gone one never sent to."""
+        self.app.store.set_setting("agent", {"instance": self.inst.id, "gatherer": self.inst.gatherer, "channel": "gone"})
+        self.fake.platform.states["own-1"] = {"name": "Mail"}
+        self.fake.attach(self.inst, "own-1")
+        self.ask_ai()
+        self.assertEqual(self.fake.platform.started, [])
+        self.assertEqual([c for c, _ in self.fake.platform.sent], ["own-1"])
+        self.assertEqual(self.app.store.setting("agent")["channel"], "own-1")
+
+    def test_one_kept_that_is_gone_and_no_own_one_starts_one(self):
+        """The agent kept gone and the instance with no own one (opened before step 44): one started, the gone one
+        never sent to."""
+        self.app.store.set_setting("agent", {"instance": self.inst.id, "gatherer": self.inst.gatherer, "channel": "gone"})
+        self.ask_ai()
+        (started,) = self.fake.platform.started
+        self.assertEqual(started["name"], "Mail")
+        self.assertEqual(self.fake.platform.sent, [])
+        self.assertEqual(self.app.store.setting("agent")["channel"], started["channel"])
+
+    def test_a_new_instances_own_agent_is_asked_not_one_started(self):
+        """A new instance's own agent (1.17's [[agents]]: named "Mail", attached), with none kept: the first ask goes
+        to it (agents.send), none started -- another attached agent (c1) not taken for it."""
+        self.fake.attach(self.inst, "c1")
+        self.fake.platform.states["own-1"] = {"name": "Mail"}
+        self.fake.attach(self.inst, "own-1")
+        self.ask_ai()
+        self.assertEqual(self.fake.platform.started, [])
+        self.assertEqual([c for c, _ in self.fake.platform.sent], ["own-1"])
+
+    def test_its_own_agent_renamed_is_still_the_one_asked(self):
+        """The instance's own agent renamed by the user before Mail first asks it (no row named "Mail"): the
+        instance's one attached agent taken for it, asked, kept; none started."""
+        self.fake.platform.states["own-1"] = {"name": "Inbox helper"}
+        self.fake.attach(self.inst, "own-1")
+        self.ask_ai()
+        self.assertEqual(self.fake.platform.started, [])
+        self.assertEqual([c for c, _ in self.fake.platform.sent], ["own-1"])
+        self.assertEqual(self.app.store.setting("agent")["channel"], "own-1")
 
     def test_turning_ai_off_hides_its_results(self):
         self.app.store.put_ai("t-budget", split="news", marks=["fyi"], summary="S")

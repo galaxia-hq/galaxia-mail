@@ -4,12 +4,8 @@
 // answered by the app's agent with its tool; the draft kept in Drafts when closed, opened from there and discarded;
 // Esc from any field; and a scheduled message taken back with Edit.
 import { expect, modKey, test } from "./galaxia/test";
-import { alone } from "./galaxia/app-panels";
 import { appGet, asked, focusList, opened, tool } from "./mail";
 
-test.afterEach(async ({ page }) => {
-  await alone(page, "mail", false);
-});
 
 test("Compose: recipients, Cc Bcc, subject, the toolbar, a file, send later and remind me", async ({ page }) => {
   const { panel, instance } = await opened(page);

@@ -4,12 +4,8 @@
 // to them, VIP), the reply box and R A F with the inline reply's close, the AI's summary and suggested replies (the
 // app's agent answering with its tool), and an agent's draft edited or discarded.
 import { expect, test } from "./galaxia/test";
-import { alone } from "./galaxia/app-panels";
 import { appGet, focusList, opened, tool } from "./mail";
 
-test.afterEach(async ({ page }) => {
-  await alone(page, "mail", false);
-});
 
 test("Thread: its toolbar, earlier messages, attachments and the back button", async ({ page }) => {
   const { panel, instance } = await opened(page);

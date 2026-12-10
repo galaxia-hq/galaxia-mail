@@ -3,12 +3,9 @@
 // draft sent by the user, the command palette, search, Ask AI answered by the app's agent, and HTML mail kept in a
 // sandboxed frame.
 import { expect, modKey, test } from "./galaxia/test";
-import { alone, appPost } from "./galaxia/app-panels";
+import { appPost } from "./galaxia/app-panels";
 import { opened, tool } from "./mail";
 
-test.afterEach(async ({ page }) => {
-  await alone(page, "mail", false);
-});
 
 test("Mail: the split inbox by keyboard, a thread opened, done and undone, and a snooze in words", async ({ page }) => {
   const { panel } = await opened(page);

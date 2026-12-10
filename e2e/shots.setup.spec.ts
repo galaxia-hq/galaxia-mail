@@ -5,7 +5,7 @@ import type { Page } from "@playwright/test";
 import { mkdirSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { expect, test } from "./galaxia/test";
-import { alone, appPost, kitLoaded, openApp, pickTheme } from "./galaxia/app-panels";
+import { appPost, kitLoaded, openApp, pickTheme } from "./galaxia/app-panels";
 import { GATHERER, open } from "./galaxia/home";
 
 const DIR = process.env.SHOTS || "";
@@ -26,7 +26,6 @@ function reset() {
 
 async function shown(page: Page, theme: string, w: number, h: number, before: () => void) {
   await page.setViewportSize({ width: w, height: h });
-  await alone(page, "mail");
   await open(page);
   await pickTheme(page, theme);
   let got = await openApp(page, "Mail", "mail");
@@ -62,9 +61,6 @@ const STATES: [string, () => void, ((page: Page, panel: import("@playwright/test
   }],
 ];
 
-test.afterEach(async ({ page }) => {
-  await alone(page, "mail", false);
-});
 
 for (const [name, before, then] of STATES)
   for (const [theme, w, h] of [["light", 1200, 800], ["dark", 800, 800]] as const)

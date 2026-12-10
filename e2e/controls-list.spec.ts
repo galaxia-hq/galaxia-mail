@@ -4,12 +4,8 @@
 // Shift+E # ! S U H Shift+H L V Z X / C ? Tab Shift+Tab [ and the G two-key moves), Undo in its toast, and Tab moving
 // focus from a button rather than switching splits.
 import { expect, modKey, test } from "./galaxia/test";
-import { alone } from "./galaxia/app-panels";
 import { appGet, focusList, opened, tool } from "./mail";
 
-test.afterEach(async ({ page }) => {
-  await alone(page, "mail", false);
-});
 
 test("Controls: the folders, labels, split tabs and the folders' button", async ({ page }) => {
   const { panel } = await opened(page);
