@@ -437,12 +437,18 @@ class OwnAgentTest(Base):
         self.assertEqual(self.fake.platform.started, [])
         self.assertEqual([c for c, _ in self.fake.platform.sent], ["c1"])
 
+    def older_galaxia(self):
+        """A Galaxia before 1.18: its agents.list says no `own`."""
+        listed = self.fake.platform._agents_list
+        self.fake.platform._agents_list = lambda inst, args, incoming: [
+            {k: v for k, v in r.items() if k != "own"} for r in listed(inst, args, incoming)]
+
     def test_one_kept_that_is_gone_gives_way_to_the_instances_own(self):
-        """The agent kept gone (discarded: attached to no instance): the instance's own -- 1.17's [[agents]], named
-        "Mail" -- asked and kept, none started, the gone one never sent to."""
+        """The agent kept gone (discarded: attached to no instance): the instance's own -- 1.17's [[agents]], which
+        agents.list says is its own (1.18) -- asked and kept, none started, the gone one never sent to."""
         self.app.store.set_setting("agent", {"instance": self.inst.id, "gatherer": self.inst.gatherer, "channel": "gone"})
         self.fake.platform.states["own-1"] = {"name": "Mail"}
-        self.fake.attach(self.inst, "own-1")
+        self.fake.attach(self.inst, "own-1", own=True)
         self.ask_ai()
         self.assertEqual(self.fake.platform.started, [])
         self.assertEqual([c for c, _ in self.fake.platform.sent], ["own-1"])
@@ -459,8 +465,39 @@ class OwnAgentTest(Base):
         self.assertEqual(self.app.store.setting("agent")["channel"], started["channel"])
 
     def test_a_new_instances_own_agent_is_asked_not_one_started(self):
-        """A new instance's own agent (1.17's [[agents]]: named "Mail", attached), with none kept: the first ask goes
+        """A new instance's own agent (1.17's [[agents]], attached; 1.18: its own), with none kept: the first ask goes
         to it (agents.send), none started -- another attached agent (c1) not taken for it."""
+        self.fake.attach(self.inst, "c1")
+        self.fake.platform.states["own-1"] = {"name": "Mail"}
+        self.fake.attach(self.inst, "own-1", own=True)
+        self.ask_ai()
+        self.assertEqual(self.fake.platform.started, [])
+        self.assertEqual([c for c, _ in self.fake.platform.sent], ["own-1"])
+
+    def test_its_own_agent_renamed_is_still_the_one_asked(self):
+        """(1.18) The instance's own agent renamed by the user before Mail first asks it, another agent attached
+        beside it: the one agents.list says is its own asked, kept; none started."""
+        self.fake.attach(self.inst, "c1")
+        self.fake.platform.states["own-1"] = {"name": "Inbox helper"}
+        self.fake.attach(self.inst, "own-1", own=True)
+        self.ask_ai()
+        self.assertEqual(self.fake.platform.started, [])
+        self.assertEqual([c for c, _ in self.fake.platform.sent], ["own-1"])
+        self.assertEqual(self.app.store.setting("agent")["channel"], "own-1")
+
+    def test_an_agent_not_its_own_is_never_taken_for_it_whatever_its_name(self):
+        """(1.18) The instance's one attached agent, named "Mail" but not its own (attached by an app's agents.attach
+        before Galaxia's step 44): never sent to; Mail's own started."""
+        self.fake.platform.states["c1"] = {"name": "Mail"}
+        self.fake.attach(self.inst, "c1")
+        self.ask_ai()
+        (started,) = self.fake.platform.started
+        self.assertEqual(self.fake.platform.sent, [])
+        self.assertEqual(self.app.store.setting("agent")["channel"], started["channel"])
+
+    def test_on_an_older_galaxia_the_one_named_mail_is_its_own(self):
+        """(1.17: no `own`) The attached agent named "Mail" taken for its own, another attached beside it not."""
+        self.older_galaxia()
         self.fake.attach(self.inst, "c1")
         self.fake.platform.states["own-1"] = {"name": "Mail"}
         self.fake.attach(self.inst, "own-1")
@@ -468,9 +505,10 @@ class OwnAgentTest(Base):
         self.assertEqual(self.fake.platform.started, [])
         self.assertEqual([c for c, _ in self.fake.platform.sent], ["own-1"])
 
-    def test_its_own_agent_renamed_is_still_the_one_asked(self):
-        """The instance's own agent renamed by the user before Mail first asks it (no row named "Mail"): the
-        instance's one attached agent taken for it, asked, kept; none started."""
+    def test_on_an_older_galaxia_its_own_renamed_is_the_lone_one(self):
+        """(1.17: no `own`) Renamed by the user (no row named "Mail"): the instance's one attached agent taken for its
+        own, asked, kept; none started."""
+        self.older_galaxia()
         self.fake.platform.states["own-1"] = {"name": "Inbox helper"}
         self.fake.attach(self.inst, "own-1")
         self.ask_ai()
