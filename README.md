@@ -38,8 +38,13 @@ JavaScript, HTML and CSS).
   today", "next week", or a time in words such as "friday 3pm").
 - **AI, by Mail's own agent** (named "Mail", made with Mail as it opens): a one-line summary of each thread, marks (Needs reply, Waiting, Meeting, FYI), 2-3
   suggested replies, Write with AI (`⌘J` in a message: say what to write, then Shorter, Friendlier, More formal or Fix
-  grammar), Ask AI about your inbox, and follow-up drafts when no one replied. New threads are sent to the agent in
-  batches, a few minutes apart. Each feature can be turned off in Settings.
+  grammar), Ask AI about your inbox, and follow-up drafts when no one replied. Each feature can be turned off in
+  Settings.
+- **Sorting and follow-ups run as jobs:** new threads are sorted in batches, a few minutes apart, each batch on a new
+  agent of Mail's own ("Mail · sorting") that closes once it's done; a follow-up draft the same way ("Mail ·
+  follow-up"). So they never wait behind what you're asking Mail's agent, nor fill its context. A batch it left
+  unsorted is asked again at once. On a Galaxia older than its apps protocol 1.19 they go to Mail's agent, as
+  before.
 
 ## Agents
 

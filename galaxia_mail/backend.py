@@ -29,10 +29,16 @@ attached to it. (Mail from before accounts -- one mailbox -- becomes the first a
                       opened before, with none -- started on demand
                       (agents.start, named "Mail", its first message given its kind and fields as agents.send gives
                       each later one); kept in the setting "agent", and one kept that is gone (attached to no instance:
-                      discarded) never sent to. Sent "(Mail · ...)" messages: a batch of new threads to
-                      sort (mail_triage: split, marks, a one-line summary, suggested replies), at most every
-                      TRIAGE_EVERY seconds; a draft to write in the user's voice (mail_write); a question about the
-                      inbox (mail_answer); a follow-up to draft (mail_draft)
+                      discarded) never sent to. Sent "(Mail · ...)" messages: a draft to write in the user's voice
+                      (mail_write); a question about the inbox (mail_answer) -- what the user asks of it
+    jobs              Mail's own work, each on a new agent of its own that closes once its turn is over (Galaxia's
+                      apps protocol 1.19: here.agents.job), so it never waits behind the user's conversation with
+                      Mail's agent nor fills its context: a batch of new threads to sort (mail_triage: split, marks,
+                      a one-line summary, suggested replies), at most every TRIAGE_EVERY seconds, one at a time --
+                      its threads left unsorted when it ends asked again at once; a follow-up to draft (mail_draft).
+                      A job's agent is the instance's own too: Mail's agent is found and kept before one starts, and
+                      a job's never taken for it (the setting "job_agents"). A Galaxia that serves no agents.close
+                      (before 1.19): sent to Mail's agent, as before
 
 Mail never sends on an agent's behalf: only the user's Send in the panel sends.
 
@@ -87,6 +93,14 @@ TRIAGE_BULK = 300              # ... of the newest only, for automated mail
 VOICE_MOST, VOICE_CHARS = 3, (40, 900)   # the user's own messages shown as how they write: how many, how long
 WRITE_CHARS = 1500             # characters of each message quoted to Write with AI and a follow-up
 SEND_RETRY, SEND_TRIES = 60.0, 30
+JOB_TIMEOUT = 900.0            # seconds a job may run (triage, a follow-up) before it's closed all the same
+JOB_NAMES = {"triage": "Mail · sorting", "followup": "Mail · follow-up"}     # each job's agent, as the list shows it
+JOBS_KEPT = 200                # the job agents remembered (the setting "job_agents"): never taken for Mail's own
+try:                           # (a galaxia_app of before Galaxia's apps protocol 1.19 has no agents.job)
+    from galaxia_app.parts import HereAgentsOwn as _Agents
+    SDK_JOBS = hasattr(_Agents, "job")
+except ImportError:            # pragma: no cover
+    SDK_JOBS = False
 FIRST_FILL = 100
 # The numbers Mail shows are the mailbox's, not the cache's: Gmail's own per label (labels.get: threads, unread) for
 # the inbox, the folders and each label of the user's, asked again for the labels a sync saw change (all of them every
@@ -444,6 +458,8 @@ class Mail:
         self._threads: List[threading.Thread] = []
         self.agent_error = ""
         self.held_asks: List[dict] = []
+        self.jobs: Optional[bool] = None                  # its own work as jobs (None: where Galaxia serves them)
+        self._jobs_running: Dict[str, threading.Thread] = {}     # each job running, by its key ("triage", ...)
         self.shared: Optional[Shared] = None              # (Google) the sign-in shared with the other apps
         self.auto: Optional[AutoSetup] = None             # ... "Set it up for me"
         self.offers: List[str] = []                       # ... accounts another app signed in, lacking Mail's scopes
@@ -2168,8 +2184,9 @@ class Mail:
             chans = here.agents.attached()
         except GalaxiaError:
             return
+        mine = self._own_channels(here)
         for chan in chans:
-            if chan == self._agent_channel():
+            if chan in mine:
                 continue
             try:
                 here.agents.tell(text, channel=chan, source=STREAM, author="the user", timestamp=now,
@@ -2226,14 +2243,14 @@ class Mail:
         snippet = " ".join((m.get("text") or m.get("snippet") or "").split())[:300]
         text = f"New mail{self._to_account(t)} from {_who(frm)}: \"{m.get('subject') or '(no subject)'}\" -- " \
                f"{snippet}  [thread {t['id']}]"
-        mine = self._agent_channel()
         for here in self.instances():
             try:
                 chans = here.agents.attached()
             except GalaxiaError:
                 continue
+            mine = self._own_channels(here)
             for chan in chans:
-                if chan == mine:
+                if chan in mine:
                     continue
                 try:
                     here.agents.tell(text, channel=chan, source=STREAM, author=mime.name_of(frm),
@@ -2657,7 +2674,8 @@ class Mail:
             except GalaxiaError:
                 continue
             if any("own" in r for r in rows):                       # (1.18) the platform says which are its own
-                own = next((r for r in rows if r.get("own")), None)
+                jobs = set(self.store.setting("job_agents") or [])   # (a job's agent is its own too: never this)
+                own = next((r for r in rows if r.get("own") and r["channel"] not in jobs), None)
                 if own is not None:
                     return self._keep_agent(i, str(own["channel"]))
                 continue
@@ -2710,6 +2728,60 @@ class Mail:
             self.agent_error = f"Mail's AI couldn't be reached: {exc}"
             self.tell_panels({"kind": "status", "setup": self.setup()})
             return False
+
+    def _use_jobs(self) -> bool:
+        """Whether Mail's own work runs as jobs (module doc): as `jobs` says (its tests), else where Galaxia serves
+        agents.close and the library has agents.job (Galaxia's apps protocol 1.19)."""
+        if self.jobs is not None:
+            return self.jobs
+        return SDK_JOBS and bool(self.galaxia.has("agents.close"))
+
+    def _job(self, text: str, said: dict, key: str, ended: Optional[Callable[[dict], None]] = None,
+             instance: Optional[Here] = None) -> bool:
+        """`text` run as a job (module doc): a new agent of the instance's own started with it, in a thread of its own,
+        closed once its turn is over -- `ended(got)` then, with how it ended (agents.job's {channel, ended, status}).
+        Where Galaxia runs no jobs, sent to Mail's agent (`_tell_agent`). -> whether it started; not if a job of the
+        same `key` is running still, or there's no instance to run it in."""
+        if not self._use_jobs():
+            return self._tell_agent(text, said, key, instance)
+        mode = os.environ.get(AGENT_ENV, "").lower()
+        if mode == "off":
+            self.agent_error = "The AI is off here (its agent isn't started on this platform)."
+            return False
+        if mode == "hold":                                  # (its tests': kept, for them to answer with its tools)
+            self.held_asks.append({"text": text, "said": said, "job": True})
+            return True
+        got = self._agent()                                 # (Mail's own found and kept first: never a job's)
+        inst = got[0] if got is not None else instance or next(iter(self.instances()), None)
+        if inst is None:
+            self.agent_error = "Open the Mail panel so its AI can start."
+            return False
+        with self._lock:
+            if key in self._jobs_running:
+                return False
+            t = threading.Thread(target=self._run_job, args=(inst, text, said, key, ended), daemon=True,
+                                 name=f"mail-job-{key}")
+            self._jobs_running[key] = t
+        t.start()
+        return True
+
+    def _run_job(self, inst: Here, text: str, said: dict, key: str,
+                 ended: Optional[Callable[[dict], None]]) -> None:
+        got: dict = {"channel": "", "ended": "failed", "status": ""}
+        try:
+            got = inst.agents.job(text, name=JOB_NAMES.get(said.get("kind") or "", AGENT_NAME), timeout=JOB_TIMEOUT,
+                                  **said)
+            self.agent_error = ""
+        except GalaxiaError as exc:
+            self.agent_error = f"Mail's AI couldn't be reached: {exc}"
+        finally:
+            with self._lock:
+                self._jobs_running.pop(key, None)
+                if got.get("channel") and not self._stop.is_set():
+                    kept = [c for c in self.store.setting("job_agents") or [] if c != got["channel"]]
+                    self.store.set_setting("job_agents", (kept + [got["channel"]])[-JOBS_KEPT:])
+        if ended is not None and not self._stop.is_set():
+            ended(got)
 
     def _later(self, text: str, said: Optional[dict], key: Optional[str]) -> None:
         with self._lock:
@@ -2810,7 +2882,9 @@ class Mail:
             return
         text = self._triage_message(batch)
         self._triage_at = now
-        if self._tell_agent(text, {"kind": "triage", "fields": {"count": len(batch)}}, key="triage"):
+        ids = [t["id"] for t in batch]
+        if self._job(text, {"kind": "triage", "fields": {"count": len(batch)}}, "triage",
+                     ended=lambda got: self._triage_ended(ids)):
             self._triaging = {t["id"]: now for t in batch}
             for t in batch:
                 self._triage_tries[t["id"]] = self._triage_tries.get(t["id"], 0) + 1
@@ -2819,6 +2893,18 @@ class Mail:
             self.tell_panels({"kind": "triaging", "threads": list(self._triaging)})
         else:
             self._queue = [t["id"] for t in batch] + self._queue
+
+    def _triage_ended(self, ids: List[str]) -> None:
+        """A triage job over: the threads of its batch it didn't sort taken back at once, not after TRIAGE_STALE --
+        each asked once more, as an unanswered batch's are."""
+        with self._lock:
+            left = [t for t in ids if t in self._triaging]
+            for t in left:
+                self._triaging.pop(t, None)
+            again = [t for t in left if self._triage_tries.get(t, 0) < 2]
+            self._queue = again + [t for t in self._queue if t not in again]
+        if left:
+            self.tell_panels({"kind": "triaging", "threads": list(self._triaging)})
 
     # -- "Also sort older mail" (sort_older): a period's inbox listed (a page a tick), its unsorted threads fetched
     #    ahead (a few a tick), and sorted in the usual batches after new mail, newest first. Kept across restarts
@@ -3266,7 +3352,7 @@ class Mail:
         voice = self._voice(t.get("account") or "", skip=tid, to=[p.get("address", "") for p in to])
         if voice:
             text += "\n\nHow the user writes (a few of their sent messages):\n" + voice
-        self._tell_agent(text, {"kind": "followup", "fields": {"subject": subject[:80]}}, key=f"followup:{tid}")
+        self._job(text, {"kind": "followup", "fields": {"subject": subject[:80]}}, f"followup:{tid}")
 
     # -- agents' tools
 
@@ -3474,7 +3560,7 @@ class Mail:
             if kind not in ("new", "reply", "reply_all", "forward"):
                 raise Invalid("kind: new, reply, reply_all or forward")
             c = self._draft_compose_for(kind, args, instance, text)
-            why = "follow-up" if self._agent_channel() == caller.channel and kind == "reply" else ""
+            why = "follow-up" if self._is_mails(instance, caller.channel) and kind == "reply" else ""
             d = self.store.draft(c, kind, c.get("thread") or "", caller.channel or "", name,
                                  instance.gatherer if instance else "", why)
             self._gmail_draft(d)
@@ -3492,8 +3578,28 @@ class Mail:
                 f"Mail panel and in Gmail's Drafts.{sends} Nothing was sent: the user sends it, edits it or discards "
                 "it, and you will be told which.")
 
+    def _own_channels(self, here: Optional[Here]) -> set:
+        """Mail's own agents: the one kept as Mail's, its jobs' (the setting "job_agents"), and -- `here` given -- every
+        agent the platform says is the instance's own (agents.list's `own`, 1.18: a job running among them). What Mail
+        tells agents of the mailbox is never told to these: they are Mail's AI."""
+        mine = {self._agent_channel(), *(self.store.setting("job_agents") or [])} - {""}
+        if here is not None:
+            try:
+                mine |= {str(r["channel"]) for r in here.agents.list() if r.get("own") and r.get("channel")}
+            except GalaxiaError:
+                pass
+        return mine
+
+    def _is_mails(self, instance: Optional[Instance], channel: Optional[str]) -> bool:
+        """Whether agent `channel` is Mail's AI: its own agent, or one of its jobs' (`_own_channels`)."""
+        if not channel:
+            return False
+        if channel in {self._agent_channel(), *(self.store.setting("job_agents") or [])}:
+            return True
+        return instance is not None and channel in self._own_channels(self.galaxia.at(instance))
+
     def _caller_name(self, instance: Optional[Instance], caller: Caller) -> str:
-        if caller.channel and caller.channel == self._agent_channel():
+        if self._is_mails(instance, caller.channel):
             return "Mail's AI"
         try:
             for a in self.galaxia.at(instance).agents.list():

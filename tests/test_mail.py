@@ -2,7 +2,9 @@
 sample mailbox (providers/sample.py) -- sync and splits, the lists and threads the panel reads, the user's actions and
 their undo, snooze and reminders on the tick, undo send and send later, the agents' tools, the app's own agent's flows
 (triage, write, ask, follow-up) with what the user and the drafting agent are told, new mail told and notified, and the
-settings. The pieces under it (mime.py, clean.py, the time words) are tested at the end."""
+settings; and (Galaxia's apps protocol 1.19) its own work as jobs -- triage and follow-ups each on an agent of its own,
+closed once its turn is over (JobsTest). The other tests run Mail as on a Galaxia that runs no jobs (before 1.19): its
+own work sent to its agent. The pieces under it (mime.py, clean.py, the time words) are tested at the end."""
 import json
 import os
 import shutil
@@ -27,6 +29,7 @@ class Base(unittest.TestCase):
     """The backend on a fake Galaxia, an instance open with a panel, the sample mailbox synced; agent c1 attached."""
 
     agent_env = None
+    jobs = False
 
     def setUp(self):
         self.data = tempfile.mkdtemp(prefix="mail-test-")
@@ -42,6 +45,7 @@ class Base(unittest.TestCase):
         self.fake = FakeGalaxia(lambda g: made.append(be.setup(g, self.sample)), folder=FOLDER, data=self.data,
                                 home=self.data)
         self.app = made[0]
+        self.app.jobs = self.jobs              # (its own work sent to its agent, as before 1.19: JobsTest's are jobs)
         self.app.triage_first = 1e9            # (the AI's first batch only when a test asks for it)
         self.app.sync_every = 3600
         self.addCleanup(self.fake.close)
@@ -599,6 +603,128 @@ class OwnAgentTest(Base):
         with mock.patch.dict(os.environ, {be.AGENT_ENV: "off"}):
             got = self.refused("POST", "ai/ask", {"question": "Anything?"})
         self.assertIn("AI is off", got["message"])
+
+
+class JobsTest(Base):
+    """(Galaxia's apps protocol 1.19) Mail's own work as jobs: a triage batch, a follow-up to draft -- each on a new agent
+    of the instance's own (here.agents.job), its turn waited for, then closed; nothing sent to Mail's agent. Mail's own
+    agent is never a job's. c1 attached, not Mail's own."""
+
+    jobs = True
+
+    def setUp(self):
+        super().setUp()
+        from galaxia_app import parts
+        patcher = mock.patch.object(parts, "JOB_EVERY", 0.02)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def until(self, test, seconds=5.0):
+        end = time.time() + seconds
+        while not test() and time.time() < end:
+            time.sleep(0.01)
+        return test()
+
+    def started(self, n=1):
+        self.assertTrue(self.until(lambda: len(self.fake.platform.started) >= n), self.fake.platform.started)
+        return self.fake.platform.started[n - 1]
+
+    def end_turn(self, channel):
+        """Its turn over -- after the job has seen it at work: a turn over before it was ever seen so is no end
+        (agents.job's guard against a message not there yet)."""
+        def looks():
+            return sum(1 for c, a in list(self.fake.platform.calls) if c == "agents.state" and a.get("channel") == channel)
+        self.fake.platform.set_state(channel, status="running", turn_over=False)
+        seen = looks()
+        self.assertTrue(self.until(lambda: looks() > seen), "the job looked at it at work")
+        self.fake.platform.set_state(channel, status="idle", turn_over=True)
+        self.assertTrue(self.until(lambda: channel in self.fake.platform.agents_closed), "its job's agent closed")
+        self.assertTrue(self.until(lambda: not self.app._jobs_running))
+
+    def test_triage_runs_on_an_agent_of_its_own_closed_once_its_turn_is_over(self):
+        self.app.triage_first = 0
+        self.app.tick()
+        job = self.started()
+        self.assertEqual((job["name"], job["kind"]), ("Mail · sorting", "triage"))
+        self.assertTrue(job["text"].startswith("(Mail · triage: "))
+        self.assertIn("### thread t-budget", job["text"])
+        self.assertIn("t-budget", self.told("triaging")[-1]["threads"])
+        got = self.ok("triage", {"threads": [{"id": "t-budget", "split": "important", "summary": "Keep the $18k?"}]},
+                      caller=job["channel"])
+        self.assertEqual(got, "Sorted 1 thread.")
+        self.end_turn(job["channel"])
+        self.assertEqual(self.fake.platform.sent, [])                       # nothing sent to an agent the user talks to
+        self.assertIn(job["channel"], self.app.store.setting("job_agents"))
+        self.assertNotEqual(self.app._agent_channel(), job["channel"])        # never kept as Mail's own agent
+
+    def test_a_batch_it_left_unsorted_is_asked_again_at_once_then_no_more(self):
+        self.app.triage_first = 0
+        self.app.tick()
+        first = self.started()
+        asked = set(self.app._triaging)
+        self.ok("triage", {"threads": [{"id": "t-budget", "split": "other"}]}, caller=first["channel"])
+        self.end_turn(first["channel"])                                     # (the rest never sorted)
+        self.assertEqual(self.app._triaging, {})                            # not shown as being sorted any more
+        self.assertEqual(set(self.app._queue[:len(asked) - 1]), asked - {"t-budget"})
+        self.app._triage_at = 0
+        self.app.tick()
+        second = self.started(2)
+        self.assertNotIn("### thread t-budget", second["text"])
+        self.end_turn(second["channel"])                                    # (unsorted again: each asked twice now)
+        self.assertFalse(set(self.app._queue) & (asked - {"t-budget"}))     # not asked a third time
+
+    def test_one_triage_job_at_a_time(self):
+        self.app.triage_first = 0
+        self.app.tick()
+        job = self.started()
+        self.app._triage_at = 0
+        self.app._triaging.clear()                                          # (as if gone stale meanwhile)
+        self.app._queue_untriaged()
+        self.app.tick()
+        time.sleep(0.1)
+        self.assertEqual(len(self.fake.platform.started), 1)                # no second job while the first runs
+        self.assertTrue(self.app._queue)                                    # its batch queued again, for after
+        self.end_turn(job["channel"])
+
+    def test_a_reminder_due_drafts_its_follow_up_on_a_job(self):
+        self.app.store.remind("t-slides", time.time() - 1, "", 3)
+        self.app.store._do("UPDATE reminders SET at = ? WHERE thread = 't-slides'", (time.time() - 4 * 86400,))
+        self.app.tick()
+        job = self.started()
+        self.assertEqual((job["name"], job["kind"], job["fields"]),
+                         ("Mail · follow-up", "followup", {"subject": "Slides for Monday"}))
+        self.ok("draft", {"thread": "t-slides", "text": "Hi Priya, just checking on the slides."}, caller=job["channel"])
+        self.end_turn(job["channel"])
+        (d,) = self.ask("GET", "state")["drafts"]
+        self.assertEqual((d["by_name"], d["why"]), ("Mail's AI", "follow-up"))
+
+    def test_its_own_agent_is_found_first_and_never_a_job_s(self):
+        self.app.store.set_setting("job_agents", ["j-old"])
+        self.fake.attach(self.inst, "j-old", own=True)                       # (a job's agent from before: its own too)
+        self.fake.attach(self.inst, "m1", own=True)                          # Mail's own
+        self.app.triage_first = 0
+        self.app.tick()
+        job = self.started()
+        self.assertEqual(self.app._agent_channel(), "m1")                    # found and kept before the job started
+        self.end_turn(job["channel"])
+        self.app.store.set_setting("agent", None)
+        self.assertEqual(self.app._agent()[1], "m1")                         # never the job's, old or new
+
+    def test_with_its_agent_held_a_job_is_kept_as_its_tests_hold_it(self):
+        with mock.patch.dict(os.environ, {be.AGENT_ENV: "hold"}):
+            self.app.triage_first = 0
+            self.app.tick()
+        (held,) = self.app.held_asks
+        self.assertEqual(held["said"]["kind"], "triage")
+        self.assertEqual(self.fake.platform.started, [])
+
+    def test_a_galaxia_that_runs_no_jobs_gets_it_sent_to_its_agent(self):
+        self.app.jobs = None
+        with mock.patch.object(self.fake.galaxia, "has", lambda call: call != "agents.close"):
+            self.app.triage_first = 0
+            self.app.tick()
+        (started,) = self.fake.platform.started                             # its agent started with it, as before
+        self.assertEqual((started["name"], started["kind"]), ("Mail", "triage"))
 
 
 class SettingsTest(Base):
