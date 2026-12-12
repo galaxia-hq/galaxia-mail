@@ -62,7 +62,7 @@ from typing import Callable, Dict, Iterable, List, Optional, Tuple
 from galaxia_app import Busy, Caller, GalaxiaError, Here, Instance, Invalid, NotFound, Refused, Response, ToolResult, \
     connect
 
-from galaxia_mail import mime
+from galaxia_mail import invites, mime
 from galaxia_mail.clean import clean
 from galaxia_mail.google_home import AutoSetup, ClientError, Shared, shown_id
 from galaxia_mail.providers import AuthExpired, HistoryGone, Offline, ProviderError, chosen
@@ -255,6 +255,17 @@ def setup(galaxia, provider=None) -> "Mail":
     def attachment_route(here, q):
         path, kind, name = app.attachment_file(str(q.get("m") or ""), str(q.get("a") or ""))
         return Response.file_at(path, kind, filename=name, download=bool(q.get("dl")))
+
+    @galaxia.requests.post("invite/preview")
+    def preview_route(here, body):
+        b = _object(body)
+        return app.calendar_invite(str(b.get("message") or ""), str(b.get("eid") or ""), str(b.get("choice") or ""))
+
+    @galaxia.requests.post("invite/respond")
+    def respond_route(here, body):
+        b = _object(body)
+        return app.calendar_invite(str(b.get("message") or ""), str(b.get("eid") or ""), str(b.get("choice") or ""),
+                                   reviewed_etag=str(b.get("etag") or ""))
 
     @galaxia.requests.post("act")
     def act_route(here, body):
@@ -1981,6 +1992,18 @@ class Mail:
                 f.write(data)
             os.replace(path + ".part", path)
         return path, att.get("mime") or "application/octet-stream", att.get("name") or "attachment"
+
+    def calendar_invite(self, mid: str, eid: str, choice: str, reviewed_etag: str | None = None) -> dict:
+        message = self.store.message(mid)
+        if message is None:
+            raise NotFound("No such message.")
+        account = self.acct_of(message["thread_id"])
+        address = self.meta(account.key).get("address", "") if account is not None else ""
+        try:
+            event = invites.event_id(message, eid, choice)
+            return invites.invitation(self.shared, address, event, choice, reviewed_etag)
+        except invites.InviteError as exc:
+            raise Refused(str(exc)) from None
 
     # -- the user's actions (and agents'): optimistic in the cache, then the provider's
 

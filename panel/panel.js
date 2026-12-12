@@ -105,7 +105,7 @@ pictures blocked until "Show images") on the panel's own background, its colours
     open: null, thread: null, threadError: "", folded: new Set(), shownQuotes: new Set(), shownImages: new Set(),
     triaging: new Set(), asks: [], compose: null, search: "", searches: [],
     navOpen: keep.get("nav", window.innerWidth > 900), screen: null, undos: [], mode: "whole", attached: [],
-    reveal: false, frameH: new Map(), imagesFrom: new Set(),
+    reveal: false, frameH: new Map(), imagesFrom: new Set(), inviteReplies: new Map(),
   };
   const isSplit = (v) => v.startsWith("split:");
   // ---------------------------------------------------------------- accounts: all together ("all"), or one (its key)
@@ -823,6 +823,92 @@ pictures blocked until "Show images") on the panel's own background, its colours
     galaxia.ui.link(href).catch(() => { window.open(href, "_blank", "noopener,noreferrer"); });
   }
 
+  function inviteReply(href) {
+    let url;
+    try { url = new URL(href); } catch { return null; }
+    if (!["https://calendar.google.com", "https://www.google.com"].includes(url.origin) || url.username || url.password ||
+        !/^\/calendar\/(?:u\/[0-9]+\/)?event$/.test(url.pathname)) return null;
+    const values = (name) => url.searchParams.getAll(name);
+    const [action] = values("action"), [eid] = values("eid"), [choice] = values("rst");
+    if ([values("action"), values("eid"), values("rst")].some((v) => v.length !== 1) || action !== "RESPOND" ||
+        !/^[A-Za-z0-9_-]{1,2048}={0,2}$/.test(eid) || !["1", "2", "3"].includes(choice)) return null;
+    return { eid, choice };
+  }
+
+  const inviteChoices = [["1", "accepted", "Yes"], ["3", "tentative", "Maybe"], ["2", "declined", "No"]];
+  function paintInvite(row, reply) {
+    const event = reply.event;
+    row.querySelector(".invite-event").replaceChildren(event ?
+      el("strong", {}, event.title) : "", event ? el("span", {}, `Organized by ${event.organizer} · Google Calendar`) : "");
+    row.querySelector(".invite-choices").hidden = !event;
+    for (const button of row.querySelectorAll("[data-response]")) {
+      button.disabled = !event || !!reply.sending;
+      button.setAttribute("aria-pressed", String(button.dataset.response === event?.response));
+    }
+    const status = row.querySelector(".invite-status");
+    status.replaceChildren(reply.text || "");
+    if (reply.fallback) status.append(el("button", { type: "button", onclick: () => openUrl(reply.fallback) }, "Respond in Google Calendar"));
+    if (reply.retry) status.append(el("button", { type: "button", onclick: reply.retry }, "Check invitation again"));
+  }
+
+  function showInvite(key, reply) {
+    S.inviteReplies.set(key, reply);
+    const row = document.querySelector(`[data-invite="${CSS.escape(key)}"]`);
+    if (row) paintInvite(row, reply);
+  }
+
+  async function checkInvite(key, message, { link, href }) {
+    showInvite(key, { text: "Checking Google Calendar…" });
+    try {
+      const event = await post("invite/preview", { message, ...link });
+      showInvite(key, { event });
+    } catch (err) {
+      showInvite(key, { text: why(err), fallback: href, retry: () => checkInvite(key, message, { link, href }) });
+    }
+  }
+
+  async function sendInviteReply(key, message, { link, href }) {
+    const previous = S.inviteReplies.get(key);
+    if (!previous?.event || previous.sending) return;
+    const { event } = previous;
+    showInvite(key, { event, sending: true, text: "Sending RSVP…" });
+    try {
+      const saved = await post("invite/respond", { message, ...link, etag: event.etag });
+      const label = inviteChoices.find(([, value]) => value === saved.response)?.[2];
+      showInvite(key, { event: saved, text: `RSVP sent · ${label}` });
+    } catch (err) {
+      showInvite(key, { text: why(err), fallback: href, retry: () => checkInvite(key, message, { link, href }) });
+    }
+  }
+
+  function inviteControls(doc, message) {
+    const links = [];
+    for (const a of doc.querySelectorAll("a[href]")) {
+      if (a.closest(".mx-q")) continue;
+      const href = a.getAttribute("href");
+      const link = inviteReply(href);
+      if (link) links.push({ a, href, link });
+    }
+    if (new Set(links.map(({ link }) => link.eid)).size !== 1) return null;
+    const key = `${message}:${links[0].link.eid}`;
+    const choices = [];
+    for (const [choice, response, label] of inviteChoices) {
+      const match = links.find(({ link }) => link.choice === choice);
+      if (match) choices.push(el("button", { type: "button", "data-response": response,
+        onclick: () => sendInviteReply(key, message, match) }, label));
+    }
+    for (const { a } of links) a.remove();
+    const eventId = `invite-event-${key}`;
+    const row = el("div", { class: "invite-reply", "data-invite": key },
+      el("div", { class: "invite-event", id: eventId }),
+      el("div", { class: "invite-choices", role: "group", "aria-label": "Respond to Calendar invitation", "aria-describedby": eventId },
+        el("span", {}, "Going?"), ...choices),
+      el("div", { class: "invite-status", role: "status" }));
+    if (!S.inviteReplies.has(key)) checkInvite(key, message, links[0]);
+    paintInvite(row, S.inviteReplies.get(key));
+    return row;
+  }
+
   // HTML mail, in a sandboxed frame: no scripts (no allow-scripts), a strict CSP, remote pictures only once allowed. It
   // sits on the panel's own background, in the panel's theme -- no white card: its text in the panel's ink, its links in
   // the accent, and its colours made to fit (adapt). Its own <style>s come with it (a newsletter's layout, its own dark
@@ -939,6 +1025,8 @@ pictures blocked until "Show images") on the panel's own background, its colours
     }
     let quoted = false;
     for (const qn of doc.querySelectorAll(".gmail_quote, blockquote[type=cite], #divRplyFwdMsg, .yahoo_quoted")) { qn.classList.add("mx-q"); quoted = true; }
+    const reply = inviteControls(doc, m.id);
+    if (reply) out.push(reply);
     const showQ = S.shownQuotes.has(m.id);
     const csp = `default-src 'none'; img-src data: ${location.origin}${imgs ? " https: http:" : ""}; style-src 'unsafe-inline'; font-src data:; script-src 'none'; form-action 'none'; base-uri 'none'`;
     const th = TH || frameTheme();
